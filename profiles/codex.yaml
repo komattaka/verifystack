@@ -1,0 +1,36 @@
+# Codex Harness Profile
+harness: codex
+notes: >
+  Maps abstract capability roles to Codex session and review workflows.
+  Playbooks reference role names only, keeping workflows portable across harnesses.
+
+roles:
+  reasoning:
+    tier: high_reasoning
+    preferred_family: user_selected_reasoning_model
+    usage: "Architecture planning, shared-hub escalation arbitration, Stop Condition resolution"
+  execution:
+    tier: coding_agent
+    preferred_family: user_selected_coding_model
+    usage: "Targeted code edits, regression tests, mutation-kill verification"
+  fast_scan:
+    tier: fast_explorer
+    preferred_family: user_selected_fast_model
+    usage: "Parallel read-only codebase survey and blast-radius indexing"
+  verifier:
+    tier: independent_review_session
+    preferred_family: user_selected_verifier_model
+    isolation: fresh_context_read_only
+    require_cross_vendor: false
+    decomposed_criteria_count: 5
+    usage: "Layer 2 LLM-as-a-Verifier executed in an isolated fresh review context"
+
+parallelism:
+  workspace_mode: git_worktree
+  require_scope_lease: true
+
+replay_execution:
+  mode: exec_cli_worktree_loop
+  isolation: "One fresh git worktree + non-interactive exec invocation per trial (no shared thread state)"
+  recommended_command: "git worktree add ../trial-<n> <pinned_commit> && codex exec -C ../trial-<n> \"Execute .verifystack/eval-benchmark.md scenario <id> and report metrics\""
+  fallback: "Start N = 10-15 new isolated Codex threads against pinned worktrees and record results in .verifystack/eval-benchmark.md"

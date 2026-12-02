@@ -1,0 +1,28 @@
+name: verifystack Integrity & Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Validate kit integrity (router budget, links, profile parity, schema)
+        run: python scripts/validate_kit.py
+
+      - name: Run unit & mutation-kill tests
+        run: python -m unittest discover -s tests -v

@@ -1,0 +1,35 @@
+# Cursor Harness Profile
+harness: cursor
+notes: >
+  Maps abstract capability roles cleanly for multi-model Cursor setups.
+
+roles:
+  reasoning:
+    tier: frontier_reasoning
+    preferred_family: user_selected_reasoning_model
+    usage: "Design tradeoffs, interface contracts, arena arbitration"
+  execution:
+    tier: coding_agent
+    preferred_family: user_selected_coding_model
+    usage: "Implementation, refactoring, test execution"
+  fast_scan:
+    tier: fast_explorer
+    preferred_family: low_latency_model
+    usage: "Grep/trace workflows and fast dependency scanning"
+  verifier:
+    tier: multi_model_panel
+    preferred_family: distinct_model_family_from_execution
+    isolation: fresh_context_read_only
+    require_cross_vendor: true
+    decomposed_criteria_count: 5
+    usage: "Cross-model Layer 2 verification + /arena bake-offs when architectural forks arise"
+
+parallelism:
+  workspace_mode: git_worktree
+  require_scope_lease: true
+
+replay_execution:
+  mode: fresh_session_or_cli_worktree
+  isolation: "Fresh Cursor Agent/Composer thread or headless CI runner per git worktree (zero shared context)"
+  recommended_command: "git worktree add ../trial-<n> <pinned_commit> && cursor-agent -p \"Execute .verifystack/eval-benchmark.md scenario <id>\" (or fresh IDE Agent tab per worktree)"
+  fallback: "Open N = 10-15 brand-new Cursor Agent tabs on pinned worktrees and log each trial in .verifystack/eval-benchmark.md"

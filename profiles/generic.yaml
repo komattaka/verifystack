@@ -1,0 +1,36 @@
+# Generic Harness Profile (Tool- & Model-Agnostic)
+harness: generic
+notes: >
+  Tool-agnostic role mapping for any AI coding agent or CLI harness.
+  Playbooks reference abstract roles only; bind concrete models inside your own environment.
+
+roles:
+  reasoning:
+    tier: planning_and_arbitration
+    preferred_family: user_selected_reasoning_model
+    usage: "Architecture planning, multi-module contract design, Stop Condition arbitration"
+  execution:
+    tier: implementation_agent
+    preferred_family: user_selected_coding_model
+    usage: "Surgical diffs, unit/E2E execution, hook and quality gate runs"
+  fast_scan:
+    tier: fast_explorer
+    preferred_family: user_selected_fast_model
+    usage: "Read-only codebase survey, how-why tracing, blast-radius scanning"
+  verifier:
+    tier: independent_reviewer
+    preferred_family: distinct_or_user_selected_verifier_model
+    isolation: fresh_context_read_only
+    require_cross_vendor: false
+    decomposed_criteria_count: 5
+    usage: "Layer 2 LLM-as-a-Verifier across 5 orthogonal criteria in fresh context"
+
+parallelism:
+  workspace_mode: git_worktree
+  require_scope_lease: true
+
+replay_execution:
+  mode: tool_agnostic_worktree_loop
+  isolation: "Separate git worktree + fresh agent session/context per trial (no cross-trial memory)"
+  recommended_command: "git worktree add ../trial-<n> <pinned_commit> && <your_agent_cli_or_runner> --prompt-file .verifystack/eval-benchmark.md"
+  fallback: "Open N = 10-15 fresh agent sessions manually against pinned worktrees and log each run in .verifystack/eval-benchmark.md"

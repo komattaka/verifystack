@@ -1,0 +1,35 @@
+# Claude Code Harness Profile
+harness: claude-code
+notes: >
+  Maps abstract capability roles to Claude Code model aliases and subagent tools.
+
+roles:
+  reasoning:
+    tier: opus
+    preferred_family: claude-opus
+    usage: "Architecture planning, multi-module contract design, Stop Condition resolution"
+  execution:
+    tier: sonnet
+    preferred_family: claude-sonnet
+    usage: "Implementation, surgical diffs, local verification suites"
+  fast_scan:
+    tier: haiku
+    preferred_family: claude-haiku
+    usage: "Parallel read-only codebase search and blast-radius indexing"
+  verifier:
+    tier: independent_subagent
+    preferred_family: claude-opus-or-sonnet
+    isolation: fresh_context_read_only
+    require_cross_vendor: false
+    decomposed_criteria_count: 5
+    usage: "Layer 2 LLM-as-a-Verifier executed in an isolated review subagent"
+
+parallelism:
+  workspace_mode: git_worktree
+  require_scope_lease: true
+
+replay_execution:
+  mode: headless_cli_worktree_loop
+  isolation: "One fresh git worktree + fresh headless invocation per trial (no session reuse)"
+  recommended_command: "git worktree add ../trial-<n> <pinned_commit> && (cd ../trial-<n> && claude -p \"Execute .verifystack/eval-benchmark.md scenario <id> and output JSON/scorecard\")"
+  fallback: "Open fresh isolated Claude Code sessions with /clear or fresh worktrees and log each trial in .verifystack/eval-benchmark.md"

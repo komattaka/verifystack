@@ -1,0 +1,36 @@
+# Antigravity Harness Profile (Gemini-priority quota optimization)
+harness: antigravity
+notes: >
+  Maps abstract capability roles to Antigravity Plan/Execute phases and subagent tiers.
+  Playbooks reference role names only, keeping workflows portable across harnesses.
+
+roles:
+  reasoning:
+    tier: planning_model
+    preferred_family: gemini-pro
+    usage: "Plan mode architecture, Stop Condition arbitration, complex tradeoffs"
+  execution:
+    tier: execution_model
+    preferred_family: gemini-flash-or-standard
+    usage: "Targeted code edits, unit/E2E execution, hook/gate runs"
+  fast_scan:
+    tier: flash
+    preferred_family: gemini-flash
+    usage: "Read-only codebase survey, how-why, blast-radius scanning"
+  verifier:
+    tier: independent_subagent
+    preferred_family: gemini-pro-or-distinct
+    isolation: fresh_context_read_only
+    require_cross_vendor: false
+    decomposed_criteria_count: 5
+    usage: "Layer 2 LLM-as-a-Verifier across 5 orthogonal criteria in fresh context"
+
+parallelism:
+  workspace_mode: share_or_worktree
+  require_scope_lease: true
+
+replay_execution:
+  mode: subagent_or_workflow_fanout
+  isolation: "Independent invoke_subagent(Workspace='share') or run_workflow parallel fan-out against pinned snapshots with zero cross-trial memory"
+  recommended_command: "run_workflow script or parallel invoke_subagent(Workspace='share') trials reading .verifystack/eval-benchmark.md"
+  fallback: "Launch fresh subagent conversations per pinned worktree/share and record Trial #1..N outcomes in .verifystack/eval-benchmark.md"

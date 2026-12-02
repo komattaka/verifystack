@@ -1,0 +1,24 @@
+# Playbook: Refactor (`refactor`)
+
+## When to Use
+De-duplicating logic, extracting shared helpers, decomposing oversized modules, or cleaning legacy code with **zero intended behavior change**.
+
+## Roles
+- Survey: `fast_scan`
+- Execution: `execution`
+- Verification: `verifier`
+
+## Pre-Flight Lease
+- Declare `Write Scope` and assert `Frozen Contracts` (all public APIs, CLI flags, schemas, and tests remain backward compatible).
+
+## Steps
+1. Verify existing test coverage on the target module; if shallow or missing, add characterization/property tests *before* moving code ([mutation-backed-tests.md](../principles/mutation-backed-tests.md)).
+2. Apply structural refactor in small, reviewable steps without mixing feature changes or metric tuning.
+3. Run [clean-diff](../skills/clean-diff/SKILL.md) to eliminate leftover dead paths and confirm mutation-kill parity does not drop.
+4. Re-run the full Layer 1 test/type/lint suite and Layer 2 Contract verification.
+
+## Exit Gate
+- All pre-existing and characterization tests pass with zero weakened assertions ([no-test-weakening.md](../principles/no-test-weakening.md)), diff strictly within `Write Scope`.
+
+## Stop Conditions
+- Behavior unexpectedly changes or breaks downstream callers -> stop and split behavior change into [bugfix.md](bugfix.md) or [feature-planned.md](feature-planned.md).

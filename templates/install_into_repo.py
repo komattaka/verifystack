@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""
+Non-destructive installer for absorbing verifystack's generic layer into a project.
+
+Copies the generic workflow layer (`AGENTS.md`, `profiles/`, `principles/`, `playbooks/`,
+`skills/`, `templates/`, and selected harness `profile.yaml`) into `<target>/.verifystack/`,
+preserving all internal relative Markdown links. Optionally syncs portable skills into
+an agent discovery folder (e.g. `.agents/skills` or `.claude/skills`) with rewritten
+relative links while keeping existing domain skills untouched.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import shutil
+import sys
+from pathlib import Path
+
+MANAGED_DIRS = ("profiles", "principles", "playbooks", "skills", "templates")
+HELPER_SCRIPTS = ("preflight.py", "run_replay.py")
+EXISTING_GATE_CANDIDATES = (
+    "services/eval/scripts/quality_gate.py",
+    "scripts/quality_gate.py",
+)
+SKIP_COPY_SUFFIXES = {".pyc", ".pyo"}
+SKIP_COPY_NAMES = {".DS_Store"}
+MD_LINK_PATTERN = re.compile(r"(?<!!)(\[[^\]]+\]\()([^)]+)(\))")
+
+
+def _should_skip_copy(path: Path) -> bool:
+    if "__pycache__" in path.parts:
+        return True
+    if path.name in SKIP_COPY_NAMES:
+        return True
+    return path.suffix.lower() in SKIP_COPY_SUFFIXES
+
+
+def _rewrite_skill_links(
+    content: str,
+    src_skill_file: Path,
+    kit_root: Path,
+    dst_skill_dir: Path,
+    vs_dir: Path,
+) -> str:
+    """Rewrite Markdown links inside a synced SKILL.md to point cleanly to .verifystack/."""
+
+    def repl(match: re.Match[str]) -> str:
+        prefix, target, suffix = match.group(1), match.group(2).strip(), match.group(3)
+        if not target or target.startswith(("http://", "https://", "mailto:", "#")):
+            return match.group(0)
+        path_part, _, frag = target.partition("#")
+        if not path_part:
+            return match.group(0)
+        resolved_src = (src_skill_file.parent / path_part).resolve()
+        try:
+            rel_in_kit = resolved_src.relative_to(kit_root.resolve())
+        except ValueError:
+            return match.group(0)
+
+        # Sibling skill synced alongside this one keeps sibling link; others target .verifystack/
+        if rel_in_kit.parts and rel_in_kit.parts[0] == "skills" and len(rel_in_kit.parts) >= 3:
+            target_path = dst_skill_dir.parent / Path(*rel_in_kit.parts[1:])
+        else:
+            target_path = vs_dir / rel_in_kit
+
+        new_rel = Path(os.path.relpath(target_path, start=dst_skill_dir)).as_posix()
+        if frag:
+            new_rel = f"{new_rel}#{frag}"
+        return f"{prefix}{new_rel}{suffix}"
+
+    return MD_LINK_PATTERN.sub(repl, content)
+
+
+def install_into_repo(
+    kit_root: Path,
+    target_repo: Path,
+    profile: str = "antigravity",
+    skills_dir: str | None = None,
+    dry_run: bool = False,
+    skip_starter_gate: bool = False,
+) -> dict[str, list[str]]:
+    kit_root = kit_root.resolve()
+    target_repo = target_repo.resolve()
+    profile_src = kit_root / "profiles" / f"{profile}.yaml"
+    if not profile_src.is_file():
+        available = sorted(p.stem for p in (kit_root / "profiles").glob("*.yaml"))
+        raise ValueError(f"Unknown profile '{profile}'. Available: {', '.join(available)}")
+
+    if not target_repo.exists():
+        raise FileNotFoundError(f"Target repository does not exist: {target_repo}")
+
+    plan: dict[str, list[str]] = {"copied": [], "preserved": [], "created_templates": []}
+    vs_dir = target_repo / ".verifystack"
+
+    def record_copy(src: Path, dst: Path) -> None:
+        rel = dst.relative_to(target_repo).as_posix()
+        plan["copied"].append(rel)
+        if not dry_run:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+
+    record_copy(kit_root / "AGENTS.md", vs_dir / "AGENTS.md")
+    record_copy(profile_src, vs_dir / "profile.yaml")
+
+    for subdir in MANAGED_DIRS:
+        src_dir = kit_root / subdir
+        for item in sorted(src_dir.rglob("*")):
+            if not item.is_file() or _should_skip_copy(item):
+                continue
+            if subdir == "templates" and item.name == "install_into_repo.py":
+                continue
+            rel_inside = item.relative_to(src_dir)
+            record_copy(item, vs_dir / subdir / rel_inside)
+
+    for script_name in HELPER_SCRIPTS:
+        src_script = kit_root / "scripts" / script_name
+        if src_script.is_file():
+            record_copy(src_script, vs_dir / "scripts" / script_name)
+
+    # Optionally mirror generic skills into agent discovery dir (e.g. .agents/skills)
+    if skills_dir:
+        skills_root = (target_repo / skills_dir).resolve()
+        managed_skill_names = {p.parent.name for p in (kit_root / "skills").glob("*/SKILL.md")}
+        if skills_root.is_dir():
+            for existing in sorted(skills_root.iterdir()):
+                if existing.is_dir() and existing.name not in managed_skill_names:
+                    plan["preserved"].append(existing.relative_to(target_repo).as_posix())
+
+        for src_skill in sorted((kit_root / "skills").glob("*/SKILL.md")):
+            dst_skill = skills_root / src_skill.parent.name / "SKILL.md"
+            plan["copied"].append(dst_skill.relative_to(target_repo).as_posix())
+            if not dry_run:
+                dst_skill.parent.mkdir(parents=True, exist_ok=True)
+                rewritten = _rewrite_skill_links(
+                    src_skill.read_text(encoding="utf-8"),
+                    src_skill,
+                    kit_root,
+                    dst_skill.parent,
+                    vs_dir,
+                )
+                dst_skill.write_text(rewritten, encoding="utf-8")
+
+    # Seed project-owned ledger and gates ONLY if absent (never overwrite project decisions)
+    ledger_dst = target_repo / "docs" / "decisions" / "decision-ledger.md"
+    if ledger_dst.exists():
+        plan["preserved"].append(ledger_dst.relative_to(target_repo).as_posix())
+    else:
+        plan["created_templates"].append(ledger_dst.relative_to(target_repo).as_posix())
+        if not dry_run:
+            ledger_dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(kit_root / "templates" / "decision-ledger.md", ledger_dst)
+
+    existing_gate = next((rel for rel in EXISTING_GATE_CANDIDATES if (target_repo / rel).is_file()), None)
+    qgate_dst = vs_dir / "quality_gate.py"
+    if existing_gate:
+        plan["preserved"].append(existing_gate)
+    elif skip_starter_gate:
+        pass
+    elif qgate_dst.exists():
+        plan["preserved"].append(qgate_dst.relative_to(target_repo).as_posix())
+    else:
+        plan["created_templates"].append(qgate_dst.relative_to(target_repo).as_posix())
+        if not dry_run:
+            qgate_dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(kit_root / "templates" / "quality_gate.template.py", qgate_dst)
+
+    return plan
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Install verifystack generic layer into a target repo")
+    parser.add_argument("--target", type=Path, required=True, help="Target repository directory")
+    parser.add_argument("--profile", default="antigravity", help="Harness profile name")
+    parser.add_argument(
+        "--skills-dir",
+        default=None,
+        help="Optional agent skill discovery folder relative to target (e.g. .agents/skills)",
+    )
+    parser.add_argument(
+        "--skip-starter-gate",
+        action="store_true",
+        help="Skip creating starter .verifystack/quality_gate.py",
+    )
+    parser.add_argument("--dry-run", action="store_true", help="Print planned changes without writing")
+    args = parser.parse_args(argv)
+
+    kit_root = Path(__file__).resolve().parent.parent
+    result = install_into_repo(
+        kit_root=kit_root,
+        target_repo=args.target.resolve(),
+        profile=args.profile,
+        skills_dir=args.skills_dir,
+        dry_run=args.dry_run,
+        skip_starter_gate=args.skip_starter_gate,
+    )
+    mode = "DRY-RUN" if args.dry_run else "INSTALLED"
+    print(f"[verifystack:{mode}] profile={args.profile} target={args.target.resolve()}")
+    print(f"  Copied/updated generic files: {len(result['copied'])}")
+    print(f"  Created starter templates:    {len(result['created_templates'])} -> {result['created_templates']}")
+    print(f"  Preserved existing project:   {len(result['preserved'])} -> {result['preserved']}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

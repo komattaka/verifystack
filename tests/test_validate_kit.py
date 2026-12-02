@@ -1,0 +1,567 @@
+#!/usr/bin/env python3
+"""
+Verification & Mutation-Kill test suite for verifystack (stdlib unittest).
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+KIT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(KIT_ROOT / "scripts"))
+sys.path.insert(0, str(KIT_ROOT / "templates"))
+
+from validate_kit import check_markdown_links, validate_kit  # noqa: E402
+from install_into_repo import install_into_repo  # noqa: E402
+from init_project import init_project  # noqa: E402
+from preflight import analyze_preflight  # noqa: E402
+from run_replay import run_replay  # noqa: E402
+
+
+def _load_template_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, str(path))
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+quality_gate_mod = _load_template_module(
+    "quality_gate_template", KIT_ROOT / "templates" / "quality_gate.template.py"
+)
+pre_commit_mod = _load_template_module(
+    "pre_commit_template", KIT_ROOT / "templates" / "pre-commit.template.py"
+)
+
+
+def _init_git_repo(repo: Path) -> None:
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "ci@example.com"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "CI"], cwd=repo, check=True, capture_output=True)
+
+
+class VerifyStackTests(unittest.TestCase):
+    def test_live_kit_passes_integrity_validator(self) -> None:
+        ok, errors = validate_kit(KIT_ROOT)
+        self.assertTrue(ok, f"Expected live verifystack to pass, errors: {errors}")
+
+    def test_installer_dry_run_and_non_destructive_ledger_preservation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "target_app"
+            repo.mkdir()
+
+            # Seed an existing human Decision Ledger using H2 heading + Japanese colon (must NEVER be overwritten)
+            ledger = repo / "docs" / "decisions" / "decision-ledger.md"
+            ledger.parent.mkdir(parents=True)
+            custom_ledger_content = "# Decisions\n\n## D-099：既存の決定事項\n"
+            ledger.write_text(custom_ledger_content, encoding="utf-8")
+
+            dry = install_into_repo(KIT_ROOT, repo, profile="antigravity", skills_dir=".agents/skills", dry_run=True)
+            self.assertFalse((repo / ".verifystack").exists(), "dry-run must not write files")
+            self.assertIn("docs/decisions/decision-ledger.md", dry["preserved"])
+
+            installed = install_into_repo(KIT_ROOT, repo, profile="claude-code", dry_run=False)
+            self.assertTrue((repo / ".verifystack" / "AGENTS.md").is_file())
+            self.assertTrue((repo / ".verifystack" / "profile.yaml").is_file())
+            self.assertIn("claude-code", (repo / ".verifystack" / "profile.yaml").read_text(encoding="utf-8"))
+            self.assertEqual(ledger.read_text(encoding="utf-8"), custom_ledger_content)
+            self.assertIn("docs/decisions/decision-ledger.md", installed["preserved"])
+
+            # Installed .verifystack/ must pass full validate_kit with zero broken links!
+            ok_vs, errs_vs = validate_kit(repo / ".verifystack")
+            self.assertTrue(ok_vs, f"Expected installed .verifystack/ links & schema to validate: {errs_vs}")
+
+            _init_git_repo(repo)
+            ok, score, _ = quality_gate_mod.evaluate_gate(repo, static_only=True)
+            self.assertTrue(ok)
+            self.assertEqual(score, 100.0)
+
+    def test_installer_skills_dir_preserves_domain_skills_and_rewrites_links(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "domain_app"
+            repo.mkdir()
+            custom_skill = repo / ".agents" / "skills" / "music-dsp-expert" / "SKILL.md"
+            custom_skill.parent.mkdir(parents=True)
+            custom_body = "---\nname: music-dsp-expert\ndescription: Domain rules\n---\n# Keep me\n"
+            custom_skill.write_text(custom_body, encoding="utf-8")
+
+            result = install_into_repo(
+                KIT_ROOT,
+                repo,
+                profile="antigravity",
+                skills_dir=".agents/skills",
+                dry_run=False,
+            )
+            self.assertIn(".agents/skills/music-dsp-expert", result["preserved"])
+            self.assertEqual(custom_skill.read_text(encoding="utf-8"), custom_body)
+
+            synced_verify = repo / ".agents" / "skills" / "verify" / "SKILL.md"
+            self.assertTrue(synced_verify.is_file())
+            self.assertIn("../../.verifystack/principles/prove-it-works.md", synced_verify.read_text(encoding="utf-8"))
+            broken_links = check_markdown_links(repo)
+            self.assertEqual(broken_links, [], f"Broken synced skill links detected: {broken_links}")
+
+    def test_pre_commit_blocks_secret_tokens(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "secret_repo"
+            repo.mkdir()
+            secret_file = repo / "config.py"
+            secret_file.write_text('TOKEN = "sk-1234567890abcdefghijklmnop"\n', encoding="utf-8")
+
+            ok, msgs = pre_commit_mod.run_pre_commit(repo, scan_files=["config.py"])
+            self.assertFalse(ok)
+            self.assertTrue(any("Secret scan" in m for m in msgs))
+
+    def test_pre_commit_scans_git_index_not_stale_working_tree(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "index_repo"
+            repo.mkdir()
+            _init_git_repo(repo)
+            cfg = repo / "env.py"
+            # Stage a leaked token into Index, then scrub the working tree file
+            cfg.write_text('API_KEY = "sk-1234567890abcdefghijklmnop"\n', encoding="utf-8")
+            subprocess.run(["git", "add", "env.py"], cwd=repo, check=True, capture_output=True)
+            cfg.write_text('API_KEY = "clean_in_working_tree"\n', encoding="utf-8")
+
+            ok, msgs = pre_commit_mod.run_pre_commit(repo)
+            self.assertFalse(ok, "Pre-commit must scan staged Git Index blob, not clean working file")
+            self.assertTrue(any("Secret scan" in m for m in msgs))
+
+    def test_quality_gate_ignores_markdown_docs_no_false_positive(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "doc_repo"
+            repo.mkdir()
+            (repo / "docs" / "decisions").mkdir(parents=True)
+            shutil.copy2(KIT_ROOT / "templates" / "decision-ledger.md", repo / "docs" / "decisions" / "decision-ledger.md")
+            _init_git_repo(repo)
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+            # Documenting that --no-verify is forbidden in markdown must NOT trigger no_test_weakening
+            (repo / "README.md").write_text("Never pass `--no-verify` or `it.skip`.\n", encoding="utf-8")
+            ok, score, _ = quality_gate_mod.evaluate_gate(repo, static_only=True)
+            self.assertTrue(ok)
+            self.assertEqual(score, 100.0)
+
+    def test_quality_gate_exempts_pre_commit_templates_from_self_match(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "hook_repo"
+            repo.mkdir()
+            (repo / "docs" / "decisions").mkdir(parents=True)
+            shutil.copy2(KIT_ROOT / "templates" / "decision-ledger.md", repo / "docs" / "decisions" / "decision-ledger.md")
+            _init_git_repo(repo)
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "base"], cwd=repo, check=True, capture_output=True)
+
+            # Adding pre-commit.template.py (which defines '--no-verify' detector regexes) must NOT fail
+            hooks_dir = repo / ".verifystack" / "templates"
+            hooks_dir.mkdir(parents=True)
+            shutil.copy2(KIT_ROOT / "templates" / "pre-commit.template.py", hooks_dir / "pre-commit.template.py")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "add pre-commit template"], cwd=repo, check=True, capture_output=True)
+
+            ok, score, _ = quality_gate_mod.evaluate_gate(repo, static_only=True, base_ref="HEAD~1")
+            self.assertTrue(ok, "pre-commit.template.py self-match false positive!")
+            self.assertEqual(score, 100.0)
+
+    def test_quality_gate_catches_committed_weakening_via_base_ref(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "committed_weak_repo"
+            repo.mkdir()
+            (repo / "docs" / "decisions").mkdir(parents=True)
+            shutil.copy2(KIT_ROOT / "templates" / "decision-ledger.md", repo / "docs" / "decisions" / "decision-ledger.md")
+            tfile = repo / "test_app.py"
+            tfile.write_text("import unittest\nclass T(unittest.TestCase):\n    def test_x(self): pass\n", encoding="utf-8")
+            _init_git_repo(repo)
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "base"], cwd=repo, check=True, capture_output=True)
+
+            # Commit the weakened test (working tree is now clean!)
+            tfile.write_text("import unittest\nclass T(unittest.TestCase):\n    @unittest.skip('later')\n    def test_x(self): pass\n", encoding="utf-8")
+            subprocess.run(["git", "add", "test_app.py"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "weaken test"], cwd=repo, check=True, capture_output=True)
+
+            ok, _, checks = quality_gate_mod.evaluate_gate(repo, static_only=True, base_ref="HEAD~1")
+            self.assertFalse(ok, "Quality gate --base-ref HEAD~1 must catch already-committed test weakening")
+            weak = next(c for c in checks if c.name == "no_test_weakening")
+            self.assertFalse(weak.passed)
+
+    def test_mutation_kill_broken_markdown_link(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            copy_root = Path(tmp) / "kit"
+            shutil.copytree(KIT_ROOT, copy_root, ignore=shutil.ignore_patterns(".git", "__pycache__"))
+            agents = copy_root / "AGENTS.md"
+            agents.write_text(
+                agents.read_text(encoding="utf-8") + "\n- Broken: [ghost](playbooks/does-not-exist.md)\n",
+                encoding="utf-8",
+            )
+            ok, errors = validate_kit(copy_root)
+            self.assertFalse(ok, "Mutant 1 (broken link) survived!")
+            self.assertTrue(any("does-not-exist.md" in e for e in errors))
+
+    def test_mutation_kill_hardcoded_model_leak_in_playbook(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            copy_root = Path(tmp) / "kit"
+            shutil.copytree(KIT_ROOT, copy_root, ignore=shutil.ignore_patterns(".git", "__pycache__"))
+            pb = copy_root / "playbooks" / "bugfix.md"
+            pb.write_text(
+                pb.read_text(encoding="utf-8") + "\nRun on sonnet-4 directly.\n",
+                encoding="utf-8",
+            )
+            ok, errors = validate_kit(copy_root)
+            self.assertFalse(ok, "Mutant 2 (hardcoded concrete model in playbook) survived!")
+            self.assertTrue(any("Concrete model identifier" in e for e in errors))
+
+    def test_mutation_kill_agents_router_line_budget_overflow(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            copy_root = Path(tmp) / "kit"
+            shutil.copytree(KIT_ROOT, copy_root, ignore=shutil.ignore_patterns(".git", "__pycache__"))
+            agents = copy_root / "AGENTS.md"
+            padding = "\n".join(f"<!-- filler {i} -->" for i in range(60))
+            agents.write_text(agents.read_text(encoding="utf-8") + "\n" + padding + "\n", encoding="utf-8")
+            ok, errors = validate_kit(copy_root)
+            self.assertFalse(ok, "Mutant 3 (AGENTS.md bloat > 90 lines) survived!")
+            self.assertTrue(any("exceeds router budget" in e for e in errors))
+
+    def test_mutation_kill_test_weakening_in_git_diff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "weak_repo"
+            repo.mkdir()
+            (repo / "docs" / "decisions").mkdir(parents=True)
+            shutil.copy2(KIT_ROOT / "templates" / "decision-ledger.md", repo / "docs" / "decisions" / "decision-ledger.md")
+            test_file = repo / "test_app.py"
+            test_file.write_text("import unittest\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n", encoding="utf-8")
+            _init_git_repo(repo)
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+            test_file.write_text(
+                "import unittest\nclass T(unittest.TestCase):\n    @unittest.skip('flaky')\n    def test_ok(self):\n        self.assertTrue(True)\n",
+                encoding="utf-8",
+            )
+            ok, score, checks = quality_gate_mod.evaluate_gate(repo, static_only=True)
+            self.assertFalse(ok, "Mutant 4 (weakened @unittest.skip diff) survived quality_gate!")
+            self.assertLess(score, 85.0)
+            weak_check = next(c for c in checks if c.name == "no_test_weakening")
+            self.assertFalse(weak_check.passed)
+
+    def test_trace_eval_skill_syncs_and_rewrites_template_links(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "trace_app"
+            repo.mkdir()
+            install_into_repo(
+                KIT_ROOT,
+                repo,
+                profile="antigravity",
+                skills_dir=".agents/skills",
+                dry_run=False,
+            )
+            synced_te = repo / ".agents" / "skills" / "trace-eval" / "SKILL.md"
+            self.assertTrue(synced_te.is_file(), "Expected trace-eval/SKILL.md to sync into .agents/skills/")
+            text = synced_te.read_text(encoding="utf-8")
+            self.assertIn("../../.verifystack/templates/action-trace.template.md", text)
+            self.assertIn("../../.verifystack/templates/eval-benchmark.template.md", text)
+            self.assertEqual(check_markdown_links(repo), [])
+
+    def test_mutation_kill_profile_missing_replay_execution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            copy_root = Path(tmp) / "kit"
+            shutil.copytree(KIT_ROOT, copy_root, ignore=shutil.ignore_patterns(".git", "__pycache__"))
+            codex_profile = copy_root / "profiles" / "codex.yaml"
+            lines = codex_profile.read_text(encoding="utf-8").splitlines()
+            stripped = "\n".join(line for line in lines if not line.startswith("replay_execution:") and "exec_cli_worktree_loop" not in line) + "\n"
+            codex_profile.write_text(stripped, encoding="utf-8")
+            ok, errors = validate_kit(copy_root)
+            self.assertFalse(ok, "Mutant (profile missing replay_execution) survived!")
+            self.assertTrue(any("replay_execution" in e for e in errors))
+
+    def test_init_project_detects_python_and_node_stacks_non_destructively(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "fullstack_app"
+            repo.mkdir()
+            (repo / "pyproject.toml").write_text(
+                '[project]\nname = "demo"\ndependencies = ["fastapi", "pytest", "ruff"]\n',
+                encoding="utf-8",
+            )
+            (repo / "package.json").write_text(
+                json.dumps(
+                    {
+                        "name": "demo-ui",
+                        "scripts": {"test": "node --test", "typecheck": "tsc --noEmit", "lint": "eslint ."},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (repo / "tsconfig.json").write_text('{"compilerOptions": {"strict": true}}\n', encoding="utf-8")
+            (repo / ".github" / "workflows").mkdir(parents=True)
+            (repo / ".github" / "workflows" / "ci.yml").write_text("name: CI\n", encoding="utf-8")
+
+            custom_agents = "# Existing AGENTS\nKeep me intact.\n"
+            (repo / "AGENTS.md").write_text(custom_agents, encoding="utf-8")
+            (repo / "docs" / "decisions").mkdir(parents=True)
+            custom_ledger = "# Decisions\n\n## D-001: Keep invariant\n"
+            (repo / "docs" / "decisions" / "decision-ledger.md").write_text(custom_ledger, encoding="utf-8")
+
+            dry = init_project(KIT_ROOT, repo, profile="generic", dry_run=True)
+            self.assertFalse((repo / ".verifystack").exists(), "dry-run must not write .verifystack")
+            self.assertIn("Python", dry["detected"]["stacks"])
+            self.assertIn("TypeScript / Node.js", dry["detected"]["stacks"])
+
+            real = init_project(KIT_ROOT, repo, profile="codex", skills_dir=".agents/skills", dry_run=False)
+            self.assertEqual((repo / "AGENTS.md").read_text(encoding="utf-8"), custom_agents)
+            self.assertEqual(
+                (repo / "docs" / "decisions" / "decision-ledger.md").read_text(encoding="utf-8"),
+                custom_ledger,
+            )
+
+            brief = (repo / ".verifystack" / "onboarding-brief.md").read_text(encoding="utf-8")
+            self.assertIn("python -m pytest -q", brief)
+            self.assertIn("ruff check .", brief)
+            self.assertIn("npm test", brief)
+            self.assertIn(".github/workflows/ci.yml", brief)
+            self.assertIn("codex exec", brief)
+            self.assertNotIn("agy ", brief)
+            self.assertNotIn("claude ", brief.replace("claude-code", ""))
+            self.assertIn("N = 10–15", brief)
+            self.assertIn(".verifystack/onboarding-brief.md", real["written_files"])
+
+            ok_vs, errs_vs = validate_kit(repo / ".verifystack")
+            self.assertTrue(ok_vs, f"Expected installed .verifystack to pass validate_kit: {errs_vs}")
+            self.assertEqual(check_markdown_links(repo), [])
+
+    def test_init_project_detects_go_and_preserves_existing_gates_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "go_vuln_scanner"
+            repo.mkdir()
+            (repo / "cmd").mkdir()
+            (repo / "go.mod").write_text("module example.com/scanner\n\ngo 1.23\n", encoding="utf-8")
+            (repo / "README.md").write_text("# Security Vulnerability Scanner\nScans Go ASTs.\n", encoding="utf-8")
+
+            first = init_project(KIT_ROOT, repo, profile="generic", write_gates=True, dry_run=False)
+            self.assertEqual(first["detected"]["existing_governance"], [])
+            gates_file = repo / ".verifystack" / "gates.json"
+            self.assertTrue(gates_file.is_file())
+            gates_data = json.loads(gates_file.read_text(encoding="utf-8"))
+            self.assertIn(["go", "test", "./..."], gates_data["quality_gate_commands"])
+            self.assertEqual(first["detected"]["readme_title"], "Security Vulnerability Scanner")
+            self.assertIn("cmd", first["detected"]["top_level_dirs"])
+
+            custom_gates = '{"quality_gate_commands": [["go", "test", "-race", "./..."]]}\n'
+            gates_file.write_text(custom_gates, encoding="utf-8")
+            second = init_project(KIT_ROOT, repo, profile="generic", write_gates=True, dry_run=False)
+            self.assertEqual(gates_file.read_text(encoding="utf-8"), custom_gates)
+            self.assertIn(".verifystack/gates.json", second["install_plan"]["preserved"])
+
+    def test_init_project_unknown_domain_full_vs_light_tier(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "legal_nda_guard"
+            (repo / "clause_analyzer").mkdir(parents=True)
+            (repo / "tests").mkdir()
+            (repo / "pyproject.toml").write_text('[project]\nname = "legal-nda-guard"\n', encoding="utf-8")
+            (repo / "README.md").write_text(
+                "# NDA Clause Guard\n## Risk Rules\nDetects asymmetric indemnity caps in commercial contracts.\n",
+                encoding="utf-8",
+            )
+
+            full_res = init_project(
+                KIT_ROOT,
+                repo,
+                profile="claude-code",
+                skills_dir=".claude/skills",
+                tier="full",
+                dry_run=False,
+            )
+            full_brief = full_res["brief_markdown"]
+            self.assertIn("`clause_analyzer/`", full_brief)
+            self.assertIn("NDA Clause Guard", full_brief)
+            self.assertIn("asymmetric indemnity caps", full_brief)
+            self.assertIn('claude -p "Execute', full_brief)
+            self.assertNotIn('\\"', full_brief)
+            self.assertIn("eval-benchmark.template.md", full_brief)
+            self.assertIn("proactively propose 2–3 mechanically scorable", full_brief)
+
+            light_res = init_project(
+                KIT_ROOT,
+                repo,
+                profile="generic",
+                tier="light",
+                dry_run=False,
+            )
+            light_brief = light_res["brief_markdown"]
+            self.assertIn("Adoption Tier: `light`", light_brief)
+            self.assertIn("Deferred Until Needed", light_brief)
+            self.assertIn("Status: Deferred (Light Tier)", light_brief)
+            self.assertNotIn("claude ", light_brief.replace("claude-code", ""))
+            self.assertTrue((repo / ".verifystack" / "templates" / "eval-benchmark.template.md").is_file())
+            ok_vs, errs_vs = validate_kit(repo / ".verifystack")
+            self.assertTrue(ok_vs, f"Expected installed .verifystack to pass validate_kit: {errs_vs}")
+            self.assertEqual(check_markdown_links(repo), [])
+
+            with self.assertRaises(ValueError):
+                init_project(KIT_ROOT, repo, profile="generic", tier="invalid-tier", dry_run=True)
+
+    def test_trace_eval_documents_two_modes_and_ten_to_fifteen_trials(self) -> None:
+        te_text = (KIT_ROOT / "skills" / "trace-eval" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("Mode A", te_text)
+        self.assertIn("Mode B", te_text)
+        self.assertIn("10–15", te_text)
+        self.assertIn("git worktree", te_text)
+        self.assertIn("False Positive Rate", te_text)
+
+    def test_quality_gate_runs_configured_python_and_fails_cleanly_on_missing_binary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "gate_cmd_repo"
+            repo.mkdir()
+            (repo / "docs" / "decisions").mkdir(parents=True)
+            shutil.copy2(KIT_ROOT / "templates" / "decision-ledger.md", repo / "docs" / "decisions" / "decision-ledger.md")
+            _init_git_repo(repo)
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "base"], cwd=repo, check=True, capture_output=True)
+
+            gates_dir = repo / ".verifystack"
+            gates_dir.mkdir()
+            gates_path = gates_dir / "gates.json"
+            gates_path.write_text(
+                json.dumps({"quality_gate_commands": [["python", "-c", "print('ok')"]]}),
+                encoding="utf-8",
+            )
+            ok, score, checks = quality_gate_mod.evaluate_gate(repo, static_only=False)
+            self.assertTrue(ok)
+            self.assertEqual(score, 100.0)
+            self.assertTrue(any(c.name == "gate_cmd_1" and c.passed for c in checks))
+
+            gates_path.write_text(
+                json.dumps({"quality_gate_commands": [["definitely_missing_bin_xyz_999", "--version"]]}),
+                encoding="utf-8",
+            )
+            ok_fail, score_fail, checks_fail = quality_gate_mod.evaluate_gate(repo, static_only=False)
+            self.assertFalse(ok_fail)
+            self.assertLess(score_fail, 85.0)
+            missing_cmd = next(c for c in checks_fail if c.name == "gate_cmd_1")
+            self.assertFalse(missing_cmd.passed)
+            self.assertIn("executable error", missing_cmd.detail)
+
+    def test_init_project_unittest_uses_start_dir_for_non_package_tests_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "py_unittest_repo"
+            (repo / "tests").mkdir(parents=True)
+            (repo / "pyproject.toml").write_text('[project]\nname = "u"\n', encoding="utf-8")
+            # Intentionally NO tests/__init__.py
+            (repo / "tests" / "test_sample.py").write_text(
+                "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertEqual(1, 1)\n",
+                encoding="utf-8",
+            )
+            res = init_project(KIT_ROOT, repo, profile="generic", write_gates=True, dry_run=False)
+            self.assertEqual(
+                res["detected"]["candidate_commands"],
+                [["python", "-m", "unittest", "discover", "-s", "tests", "-v"]],
+            )
+            _init_git_repo(repo)
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+            ok, score, _ = quality_gate_mod.evaluate_gate(repo, static_only=False)
+            self.assertTrue(ok)
+            self.assertEqual(score, 100.0)
+
+    def test_installer_excludes_pycache_and_skips_starter_gate_when_project_gate_exists(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_kit = Path(tmp) / "kit"
+            shutil.copytree(KIT_ROOT, fake_kit, ignore=shutil.ignore_patterns(".git", "__pycache__"))
+            cache_dir = fake_kit / "templates" / "__pycache__"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            (cache_dir / "install_into_repo.cpython-314.pyc").write_bytes(b"pyc-bytes")
+
+            repo = Path(tmp) / "existing_gate_repo"
+            existing_gate = repo / "services" / "eval" / "scripts" / "quality_gate.py"
+            existing_gate.parent.mkdir(parents=True, exist_ok=True)
+            existing_gate.write_text("# existing project gate\n", encoding="utf-8")
+
+            res = install_into_repo(fake_kit, repo, profile="antigravity", skills_dir=".agents/skills", dry_run=False)
+            self.assertFalse((repo / ".verifystack" / "quality_gate.py").exists())
+            self.assertIn("services/eval/scripts/quality_gate.py", res["preserved"])
+            self.assertTrue((repo / ".verifystack" / "scripts" / "preflight.py").is_file())
+            self.assertTrue((repo / ".verifystack" / "scripts" / "run_replay.py").is_file())
+            leaked_pyc = list((repo / ".verifystack").rglob("*.pyc")) + list((repo / ".verifystack").rglob("__pycache__"))
+            self.assertEqual(leaked_pyc, [])
+
+            ok_vs, errs_vs = validate_kit(repo / ".verifystack")
+            self.assertTrue(ok_vs, f"Expected installed .verifystack to pass validate_kit: {errs_vs}")
+
+    def test_preflight_detects_hub_references_tests_and_active_ledger_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "preflight_repo"
+            (repo / "frontend" / "lib").mkdir(parents=True)
+            (repo / "frontend" / "components").mkdir(parents=True)
+            (repo / "frontend" / "tests").mkdir(parents=True)
+            (repo / "docs" / "decisions").mkdir(parents=True)
+
+            (repo / "frontend" / "lib" / "types.ts").write_text("export interface ScoreData { title: string }\n", encoding="utf-8")
+            (repo / "frontend" / "components" / "Widget.tsx").write_text(
+                "import { ScoreData } from '../lib/types';\nexport function Widget() { return null; }\n",
+                encoding="utf-8",
+            )
+            (repo / "frontend" / "components" / "Page.tsx").write_text(
+                "import { Widget } from './Widget';\nexport function Page() { return Widget(); }\n",
+                encoding="utf-8",
+            )
+            (repo / "frontend" / "tests" / "widget.test.mjs").write_text(
+                "import { Widget } from '../components/Widget';\n",
+                encoding="utf-8",
+            )
+            (repo / "docs" / "decisions" / "decision-ledger.md").write_text(
+                "# Ledger\n\n| ID | Date | Decision | Status |\n|---|---|---|---|\n"
+                "| D-001 | 2026-10-05 | Widget color must stay neutral | Active |\n"
+                "| D-002 | 2026-10-05 | Old widget layout | Superseded by D-001 |\n"
+                "| D-003 | 2026-10-06 | Old resolved rule | Resolved by D-001 |\n",
+                encoding="utf-8",
+            )
+
+            leaf = analyze_preflight(repo, ["frontend/components/Widget.tsx"])
+            self.assertFalse(leaf["hub_touched"])
+            self.assertEqual(leaf["recommended_playbook"], "feature-light")
+            self.assertIn("frontend/components/Page.tsx", leaf["reverse_references"])
+            self.assertIn("frontend/tests/widget.test.mjs", leaf["candidate_tests"])
+            dec_ids = [d["id"] for d in leaf["active_decisions"]]
+            self.assertEqual(dec_ids, ["D-001"])
+
+            hub = analyze_preflight(repo, ["frontend/lib/types.ts"])
+            self.assertTrue(hub["hub_touched"])
+            self.assertEqual(hub["recommended_playbook"], "feature-planned")
+            self.assertIn("frontend/components/Widget.tsx", hub["reverse_references"])
+
+    def test_run_replay_isolates_detached_worktrees_across_trials(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "replay_repo"
+            repo.mkdir()
+            _init_git_repo(repo)
+            (repo / "check.txt").write_text("clean\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "seed"], cwd=repo, check=True, capture_output=True)
+
+            dry = run_replay(repo, "HEAD", trials=2, verify_cmd="python -c \"import pathlib; assert pathlib.Path('check.txt').exists()\"", dry_run=True)
+            self.assertTrue(dry["dry_run"])
+
+            # Mutate check.txt via agent_cmd in each trial; verify_cmd proves fresh worktree starts clean every trial
+            res = run_replay(
+                repo,
+                "HEAD",
+                trials=2,
+                agent_cmd="python -c \"import pathlib; p = pathlib.Path('dirty_marker.txt'); assert not p.exists(); p.write_text('trial')\"",
+                verify_cmd="python -c \"import pathlib; assert pathlib.Path('dirty_marker.txt').exists()\"",
+            )
+            self.assertEqual(res["passed_count"], 2)
+            self.assertEqual(res["pass_at_1"], 1.0)
+            self.assertEqual(res["pass_all_k"], 1.0)
+            self.assertFalse((repo / "dirty_marker.txt").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,48 @@
+# AGENTS.md — verifystack Entry Router
+
+> Thin router (< 90 lines). Load files progressively via the routing table below instead of pre-loading everything.
+
+## 1. Precedence (Highest Wins)
+1. **Human Decision Trace Ledger** (`docs/decisions/decision-ledger.md`) — append-only, never overridden by playbooks or agent improvisation. See [ledger-precedence.md](principles/ledger-precedence.md).
+2. **Active Task Plan** (required for `feature-planned` and `experiment` tasks).
+3. **Repository Contracts & Architecture Specs**.
+4. **This Router (`AGENTS.md`)** and [principles/](principles/ledger-precedence.md).
+
+## 2. Hard Stop Conditions
+Stop immediately, report exact facts/logs, and ask the user or re-plan when any condition fires:
+- Same root cause fails **2 consecutive times** ([stop-after-two-failures.md](principles/stop-after-two-failures.md)).
+- **2+ divergent design approaches** require product/human judgment.
+- Modifying a **shared hub contract** (types, DB/API schema, dependency manifest, core router) during a `feature-light` task -> escalate to [feature-planned.md](playbooks/feature-planned.md).
+- Any instruction conflicts with `decision-ledger.md`.
+
+## 3. Automatic Pre-Flight Parallel Lease
+Before editing in concurrent worker (`worktree`/`share`/multi-session) or hub-adjacent sessions ([parallel-scope-lease.md](principles/parallel-scope-lease.md); optional for isolated serial single-session edits):
+- Run `scripts/preflight.py` (when installed) and declare a brief 2-line **Write Scope** and **Frozen Contracts**.
+- Multi-agent / parallel sessions MUST use `git worktree` or isolated workspaces (`share`/`branch`). Never share one mutable working tree across concurrent writers.
+
+## 4. Capability Role Routing
+Playbooks and skills reference abstract roles (`reasoning`, `execution`, `fast_scan`, `verifier`). Resolve concrete models strictly from your harness profile:
+- Generic (any agent): [generic.yaml](profiles/generic.yaml)
+- Antigravity: [antigravity.yaml](profiles/antigravity.yaml)
+- Claude Code: [claude-code.yaml](profiles/claude-code.yaml)
+- Codex: [codex.yaml](profiles/codex.yaml)
+- Cursor: [cursor.yaml](profiles/cursor.yaml)
+
+## 5. Playbook & Skill Routing Table
+
+| Intent | Load Playbook | Core Skills & Hard Principles |
+|---|---|---|
+| Understand bug / codebase behavior | [investigate.md](playbooks/investigate.md) | [how-why](skills/how-why/SKILL.md), [blast-radius](skills/blast-radius/SKILL.md) |
+| Reproduce and fix defect | [bugfix.md](playbooks/bugfix.md) | [prove-it-works.md](principles/prove-it-works.md), [mutation-backed-tests.md](principles/mutation-backed-tests.md) |
+| Isolated UI / small feature (non-hub) | [feature-light.md](playbooks/feature-light.md) | [parallel-scope-lease.md](principles/parallel-scope-lease.md), [minimal-surgical-diff.md](principles/minimal-surgical-diff.md) |
+| Shared hub contract / multi-module feature | [feature-planned.md](playbooks/feature-planned.md) | [blast-radius](skills/blast-radius/SKILL.md), [arena](skills/arena/SKILL.md) |
+| Behavior-preserving cleanup | [refactor.md](playbooks/refactor.md) | [clean-diff](skills/clean-diff/SKILL.md), [no-test-weakening.md](principles/no-test-weakening.md) |
+| ML / DSP / numeric metric tuning | [experiment.md](playbooks/experiment.md) | [explain-the-number.md](principles/explain-the-number.md), [no-silent-fallback.md](principles/no-silent-fallback.md) |
+| Final verification, diff hygiene & push | [ship.md](playbooks/ship.md) | [clean-diff](skills/clean-diff/SKILL.md), [verify](skills/verify/SKILL.md) |
+| Update `AGENTS.md`, `profile.yaml`, or hard principles | [ship.md](playbooks/ship.md) | [trace-eval](skills/trace-eval/SKILL.md) (auto-triggered) |
+
+## 6. Dual-Layer Verification Invariant
+1. **Layer 1 (Deterministic Gate)**: Run real tests, mutation-kill checks, typecheck/build, and [quality_gate.template.py](templates/quality_gate.template.py). Never weaken assertions ([no-test-weakening.md](principles/no-test-weakening.md)).
+2. **Layer 2 (Multi-Criteria LLM Verifier)**: Run [verify/SKILL.md](skills/verify/SKILL.md) in an independent context across 5 orthogonal criteria before shipping non-trivial changes.
+3. **Meta-Change Auto-Trigger (`trace-eval`)**: Automatically run [trace-eval](skills/trace-eval/SKILL.md) with [action-trace.template.md](templates/action-trace.template.md) when modifying LLM models, `profiles/*.yaml`, `AGENTS.md`, `enforcement: hard` principles, or `verify`/`trace-eval` specs.
+4. **Traceability**: Label unexecuted hypotheses as *Inferred*, observed outputs as *Measured*, and cite 1-line `Principle / Decision ID` only at real design forks ([decision-trace-citation.md](principles/decision-trace-citation.md)).

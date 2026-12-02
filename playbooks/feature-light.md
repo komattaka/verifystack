@@ -1,0 +1,26 @@
+# Playbook: Lightweight Feature (`feature-light`)
+
+## When to Use
+UI polish, isolated component additions, or bounded single-module features that do **not** alter shared hub contracts or experiment metrics. (Skips heavyweight planning docs for speed.)
+
+## Roles
+- Implementation: `execution`
+- Independent check: `verifier` (before ship)
+
+## Pre-Flight Lease
+- Auto-declare 2-line `Write Scope` and `Frozen Contracts` ([parallel-scope-lease.md](../principles/parallel-scope-lease.md)).
+- Concurrent sessions MUST run in `git worktree` / isolated workspace (`share`/`branch`).
+- **Hub Escalation Trigger**: If [blast-radius](../skills/blast-radius/SKILL.md) detects edits to shared types, DB/API schemas, router entries, or dependency manifests -> immediately escalate to [feature-planned.md](feature-planned.md).
+
+## Steps
+1. Confirm compatibility with `docs/decisions/decision-ledger.md`.
+2. Build the smallest clean implementation directly inside the declared `Write Scope`.
+3. Add deterministic tests covering edge cases and non-trivial invariants ([mutation-backed-tests.md](../principles/mutation-backed-tests.md)).
+4. Verify runtime behavior cleanly (E2E/DOM/API smoke check with 0 console/network errors).
+5. Run [ship.md](ship.md).
+
+## Exit Gate
+- Passing Layer 1 tests + Layer 2 `verify` pass on diff hygiene and contract non-conflict.
+
+## Stop Conditions
+- Hub contract escalation triggers, 2+ divergent UX/architecture choices require human input, or 2 consecutive failures occur.

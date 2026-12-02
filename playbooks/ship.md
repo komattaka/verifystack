@@ -1,0 +1,26 @@
+# Playbook: Ship (`ship`)
+
+## When to Use
+Final preparation, verification, cleanup, commit, and push for any completed task.
+
+## Roles
+- Cleanup & Gate Run: `execution`
+- Final Audit (for non-trivial / multi-file changes): `verifier`
+
+## Pre-Flight Lease
+- Confirm `git status` contains zero unrelated scratch files, secrets, or cross-session leaks.
+
+## Steps
+1. Run [clean-diff](../skills/clean-diff/SKILL.md) to prune unused imports, dead helpers, debug logs, and AI boilerplate — with automatic test + mutation-kill re-verification.
+2. Run [verify](../skills/verify/SKILL.md):
+   - **Layer 1 (Deterministic)**: unit/property/mutation tests, typecheck/build, E2E checks, and [quality_gate.template.py](../templates/quality_gate.template.py).
+   - **Layer 2 (Multi-Criteria LLM Verifier)**: independent 5-criteria pass for non-trivial changes.
+   - **Meta-Change Auto-Trigger**: if an LLM model, `profiles/*.yaml`, `AGENTS.md`, an `enforcement: hard` principle, or `verify`/`trace-eval` spec changed, also run [trace-eval](../skills/trace-eval/SKILL.md) automatically.
+3. Inspect `git diff --cached` / `git status` and stage **only** files belonging to the active task.
+4. Create granular conventional commit(s) and push without ever bypassing hooks (`--no-verify` is forbidden per [no-test-weakening.md](../principles/no-test-weakening.md)).
+
+## Exit Gate
+- Both Layer 1 and Layer 2 gates PASS after the *final* edit; working tree clean of task leftovers; commit & push verified.
+
+## Stop Conditions
+- Pre-commit, pre-push, or Quality Gate fails twice for the same root cause ([stop-after-two-failures.md](../principles/stop-after-two-failures.md)).
