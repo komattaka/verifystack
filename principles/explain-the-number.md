@@ -1,6 +1,6 @@
 ---
 id: explain-the-number
-trigger: "Whenever reporting accuracy, latency, benchmark gains, or tuning numeric parameters"
+read_when: "Whenever reporting accuracy, latency, benchmark gains, or tuning numeric parameters"
 enforcement: hard
 ---
 

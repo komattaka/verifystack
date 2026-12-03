@@ -1,6 +1,6 @@
 ---
 id: ledger-precedence
-trigger: "Before any architecture choice, refactor, or reversing an existing design behavior"
+read_when: "Before any architecture choice, refactor, or reversing an existing design behavior"
 enforcement: hard
 ---
 

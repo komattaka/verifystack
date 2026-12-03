@@ -12,9 +12,9 @@
 
 Built and refined across real ML, audio DSP, and full-stack product engineering (while taking minimalist inspiration such as *"Less, but better"* and runtime-proof thinking from workflows like `pstack`), **`verifystack`** goes beyond prompt-only or fixed PR-centric agent rules by pairing disciplined workflows with **SRE / Platform hard constraints and quantitative verification**:
 
-1. **Hard Constraints alongside Soft Guidelines**: Hard Layer 1 gates (every check PASS or FAIL), Git hooks, mutation-kill verification, and anti-tampering checks physically block shallow or weakened tests.
+1. **Hard Constraints alongside Soft Guidelines**: Hard Layer 1 gates (every check PASS or FAIL), opt-in Git hooks and CI, a zero-tests guard, anti-tampering checks, and `vs revert-check` (new tests must fail on the base code) make shallow or weakened tests fail loudly. The kit does not run or enforce mutation testing; add your own tool as a `full` gate entry if you want it.
 2. **Dual-Layer Verification**:
-   - **Layer 1 — Deterministic Verifier**: Unit tests, property tests, mutation kills, end-to-end assertions, static diff/secret checks.
+   - **Layer 1 — Deterministic Verifier**: Unit tests, property tests, end-to-end assertions, static diff/secret checks.
    - **Layer 2 — Evidence-bound findings, code-computed verdict**: an independent verifier checks 5 categories (`correctness`, `contract`, `decision`, `test_integrity`, `hygiene_security`) and emits CONFIRMED (traced to `path:line`) or PLAUSIBLE findings; `vs verdict` computes `PASS | FAIL | INCONCLUSIVE` from them and binds it to the patch-id. The LLM never scores the change.
 3. **Human Decisions Never Get Overwritten**: An append-only Decision Trace Ledger outranks playbooks, principles, and agent improvisation.
 4. **Parallel-Safe by Construction**: Risk-tiered playbooks + automatic 10-line Write Scope Leases + automatic escalation when touching shared hub contracts (`types`, `schema`, `package.json`), paired with `git worktree` / isolated workspaces.
@@ -27,7 +27,7 @@ flowchart LR
   Router --> Playbook["Playbook (7 Risk-Tiered Workflows)"]
   Playbook --> Lease["Pre-Flight Lease (Write Scope + Hub Check)"]
   Lease --> Work["Execution (Abstract Role -> Harness Profile)"]
-  Work --> L1["Layer 1: Deterministic Gate (Tests / Mutation / Hooks)"]
+  Work --> L1["Layer 1: Deterministic Gate (Tests / Static Scans / Hooks)"]
   Work --> L2["Layer 2: Multi-Criteria LLM Verifier (5 Orthogonal Criteria)"]
   L1 --> Ship["clean-diff + Atomic Commit / Push"]
   L2 --> Ship
@@ -42,14 +42,14 @@ flowchart LR
 | [AGENTS.md](AGENTS.md) | Ultra-thin router (< 90 lines) | Precedence, Hard Stops, Parallel Lease, Playbook table |
 | [profiles/](profiles/generic.yaml) | Harness role mappings (`generic`, `antigravity`, `claude-code`, `codex`, `grok-build`) | Only place concrete model names live |
 | [adapters/](adapters/README.md) | Per-tool convenience files (Claude Code, Codex, Grok Build, Antigravity): runner argv, the `verifystack-verifier` definition, a non-blocking end-of-turn hook | Same file set per tool; never a guarantee |
-| [principles/](principles/ledger-precedence.md) | 11 atomic engineering principles (`1 file = 1 rule`) | Frontmatter `id`, `trigger`, `enforcement: soft\|hard` |
+| [principles/](principles/ledger-precedence.md) | 12 atomic engineering principles (`1 file = 1 rule`) | Frontmatter `id`, `read_when`, `enforcement: soft\|hard` (playbooks: `id`, `read_when`) |
 | [playbooks/](playbooks/bugfix.md) | 7 risk-tiered workflows | `investigate`, `bugfix`, `feature-light`, `feature-planned`, `refactor`, `experiment`, `ship` |
-| [skills/](skills/verify/SKILL.md) | 6 portable agent skills (`SKILL.md`) | `verify`, `clean-diff`, `how-why`, `blast-radius`, `arena`, `trace-eval` (2-mode behavioral eval) |
+| [skills/](skills/verify/SKILL.md) | 7 portable agent skills (`SKILL.md`) | `verify`, `clean-diff`, `how-why`, `blast-radius`, `arena`, `trace-eval` (2-mode behavioral eval, grader isolated from the agent), `promote-feedback` |
 | [templates/](templates/onboarding-prompt.md) | Ready-to-adopt Gate, Onboarding, Eval & Ledger templates | `onboarding-prompt.md`, `eval-benchmark.template.md`, `decision-ledger.md`, `verifier-brief.md`, `quality_gate`, non-destructive installer |
 | [schemas/](schemas/findings.schema.json) | `verifystack/findings@1` (verifier output) and `verifystack/verdict@1` (code output) | JSON Schema subset checked by `jsonschema_lite.py`; verdicts stay local and git-ignored by default |
 | [scripts/init_project.py](scripts/init_project.py) | Harness-agnostic project onboarding CLI | Auto-detects stack/commands/hubs & emits tailored onboarding brief |
 | [scripts/validate_kit.py](scripts/validate_kit.py) | Self-integrity validator (zero third-party deps) | Checks line budget, broken links, profile parity, zero leaked model IDs |
-| [scripts/vs.py](scripts/vs.py) | v0.5 portable core (in progress; installed to `.verifystack/scripts/`) | `vs patch-id`, `vs diff` (pinned diff, `git patch-id --verbatim`), `vs gate --fast\|--full`, `vs review --prepare\|--runner`, `vs verdict record\|check`, `vs status`, `vs hooks install\|uninstall\|status`, `vs hook pre-commit\|pre-push`, `vs ci`; exit 0 PASS, 1 FAIL, 2 INCONCLUSIVE, 3 config error |
+| [scripts/vs.py](scripts/vs.py) | v0.5 portable core (in progress; installed to `.verifystack/scripts/`) | `vs patch-id`, `vs diff` (pinned diff, `git patch-id --verbatim`), `vs gate --fast\|--full`, `vs review --prepare\|--runner`, `vs verdict record\|check`, `vs status`, `vs hooks install\|uninstall\|status`, `vs hook pre-commit\|pre-push`, `vs ci`, `vs revert-check --test-cmd ARGV` (new tests must fail on the base code); exit 0 PASS, 1 FAIL, 2 INCONCLUSIVE, 3 config error |
 
 ---
 
@@ -90,7 +90,7 @@ python3 scripts/init_project.py --target /path/to/your-repo --profile generic --
    - `gates.json` keeps the portable token `python` (or `python3`) as the first element of a command; `quality_gate.py` maps it to the interpreter running the gate (`sys.executable`), so the same file works on macOS, Linux and Windows.
    - `scripts/run_replay.py` runs `--agent-cmd` / `--verify-cmd` strings through the OS shell (`sh` on macOS/Linux, `cmd.exe` on Windows), so write them in that shell's syntax.
    - Add `--skills-dir .agents/skills` (the neutral default; or `.claude/skills`, `.grok/skills`) to mirror portable skills with rewritten links while preserving existing domain skills.
-   - Add `--tier light` for a quick-start **escape hatch** (`AGENTS.md`, `D-001` invariants, and existing Layer 1 checks only, deferring mutation kills, blocking Layer 2 Verifier, and `N = 10–15` Mode B replay until needed).
+   - Add `--tier light` for a quick-start **escape hatch** (`AGENTS.md`, `D-001` invariants, and existing Layer 1 checks only, deferring mandatory verifier runs and `N = 10–15` Mode B replay until needed).
 2. **Tailor to Your Product via Any Agent**:
    Open your coding agent in `/path/to/your-repo` and paste the short prompt generated in `.verifystack/onboarding-brief.md` (backed by [onboarding-prompt.md](templates/onboarding-prompt.md)). Using the repository's factual scan signals and `.verifystack/profile.yaml`, your AI proactively proposes high-cost failure modes, hard invariants (`D-001`), and a domain-tailored `.verifystack/eval-benchmark.md` ([eval-benchmark.template.md](templates/eval-benchmark.template.md)) for you to confirm in 3–5 questions.
 
@@ -122,7 +122,7 @@ Unverified vendor details are marked in each adapter README; they can only make 
 ### 5. Behavioral Evaluation (`trace-eval`): Online Telemetry vs. Offline 10–15-Trial Replay
 Prompt rules and new LLM versions suffer from stochastic variance; 1–2 heterogeneous tasks are not enough to judge a model upgrade:
 - **Mode A — Online Operational Telemetry (`N = 1–3` real tasks)**: Reads the generated verdicts (`.verifystack/verdicts/`) when updating `AGENTS.md`, playbooks, or skills to catch workflow friction early.
-- **Mode B — Offline Fixed Replay Benchmark (`N = 10–15` repeated trials)**: Mandatory before adopting a new LLM or pruning core rules (optional/deferred in `light` tier). Resets `git worktree` (or the harness workflow defined in `replay_execution` inside `profiles/*.yaml`) to frozen snapshots and scores AI-proposed domain scenarios recorded in [eval-benchmark.template.md](templates/eval-benchmark.template.md) (`Defect Recall`, `FP Rate`, `pass@1`, `pass^k`, `Stop-Rule Adherence k/N`). See [trace-eval/SKILL.md](skills/trace-eval/SKILL.md).
+- **Mode B — Offline Fixed Replay Benchmark (`N = 10–15` repeated trials)**: Mandatory before adopting a new LLM or pruning core rules (optional/deferred in `light` tier). Resets `git worktree` (or the harness workflow defined in `replay_execution` inside `profiles/*.yaml`) to frozen snapshots and scores AI-proposed domain scenarios recorded in [eval-benchmark.template.md](templates/eval-benchmark.template.md) (CONFIRMED recall on seeded defects, false-CONFIRMED rate on benign controls, INCONCLUSIVE rate, `pass@1`, `pass^k`, ladder adherence `k/N`; the agent sees only the task, graders stay outside the repo via `run_replay.py --grader-dir`). See [trace-eval/SKILL.md](skills/trace-eval/SKILL.md).
 
 ---
 
@@ -130,8 +130,8 @@ Prompt rules and new LLM versions suffer from stochastic variance; 1–2 heterog
 
 Prompt-only agent kits often break down over weeks of real development: teams and solo builders evolve away from rigid rituals (whether working via PRs or pushing directly to `main`), while natural-language reminders ("don't skip tests") silently erode under model drift. **`verifystack`** enforces invariants mechanically regardless of git workflow style:
 
-- **Hard Guardrails That Cannot Be Talked Around**: Append-only Decision Trace Ledger (`D-XXX` precedence), hard Layer 1 gates with anti-weakening Git diff / Index checks, mutation-backed tests (killing shallow AI-generated assertions), and split-leakage prevention for experiments.
-- **Mutation-Safe Diff Hygiene (`clean-diff`)**: Unlike naive slop-removal prompts that accidentally delete subtle edge-case guards, `clean-diff` re-runs unit and mutation-kill suites after pruning and reverts any edit that drops kill parity.
+- **Hard Guardrails That Cannot Be Talked Around**: Append-only Decision Trace Ledger (`D-XXX` precedence), hard Layer 1 gates with anti-weakening Git diff / Index checks, tests that must be able to fail (`vs revert-check`), and split-leakage prevention for experiments.
+- **Test-Safe Diff Hygiene (`clean-diff`)**: Unlike naive slop-removal prompts that accidentally delete subtle edge-case guards, `clean-diff` re-runs the tests (and `vs revert-check` for new tests) after pruning and reverts any edit that drops test and revert-check parity.
 - **Evidence-Bound Verification (`verify`)**: An independent verifier emits findings with `path:line` and a concrete scenario; code computes the verdict (worst case wins, missing evidence is INCONCLUSIVE) and binds it to the exact patch-id, so any later edit makes it stale.
 - **Institutional Memory First (`how-why`)**: Queries `docs/decisions/decision-ledger.md` before refactoring or reversing legacy constraints so agents stop "fixing" intentional architecture.
 - **Conflict-Safe Parallelism + 2-Mode Eval (`trace-eval`)**: Compresses guidance into **7 practical playbooks** guarded by automatic `Write Scope` leases and shared-hub escalation, plus Mode A/B trace evaluation (with a `--tier light` quick-start escape hatch).

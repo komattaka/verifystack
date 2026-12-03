@@ -37,5 +37,5 @@ parallelism:
 replay_execution:
   mode: subagent_or_workflow_fanout
   isolation: "Independent invoke_subagent(Workspace='share') or run_workflow parallel fan-out against pinned snapshots with zero cross-trial memory"
-  recommended_command: "run_workflow script or parallel invoke_subagent(Workspace='share') trials reading .verifystack/eval-benchmark.md"
-  fallback: "Launch fresh subagent conversations per pinned worktree/share and record Trial #1..N outcomes in .verifystack/eval-benchmark.md"
+  recommended_command: "python3 .verifystack/scripts/run_replay.py --commit <pinned_commit> --task .verifystack/eval/tasks/<id>.md --grader-dir <dir-outside-the-repo> --verify-cmd \"<grader command>\" --agent-cmd \"<script that sends stdin to a fresh subagent run and waits>\""
+  fallback: "Launch fresh subagent conversations per pinned worktree/share; give each only the task text and keep graders outside the repository"

@@ -36,5 +36,5 @@ parallelism:
 replay_execution:
   mode: headless_cli_worktree_loop
   isolation: "One fresh git worktree + fresh headless invocation per trial (no session reuse)"
-  recommended_command: "git worktree add ../trial-<n> <pinned_commit> && (cd ../trial-<n> && claude -p \"Execute .verifystack/eval-benchmark.md scenario <id> and output JSON/scorecard\")"
-  fallback: "Open fresh isolated Claude Code sessions with /clear or fresh worktrees and log each trial in .verifystack/eval-benchmark.md"
+  recommended_command: "python3 .verifystack/scripts/run_replay.py --commit <pinned_commit> --task .verifystack/eval/tasks/<id>.md --grader-dir <dir-outside-the-repo> --verify-cmd \"<grader command>\" --trials <N> --agent-cmd \"claude -p\""
+  fallback: "Open fresh isolated Claude Code sessions with /clear or fresh worktrees; give each only the task text and keep graders outside the repository"

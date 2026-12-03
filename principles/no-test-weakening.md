@@ -1,6 +1,6 @@
 ---
 id: no-test-weakening
-trigger: "Before modifying assertions, thresholds, skip flags, or CI/hook gates"
+read_when: "Before modifying assertions, thresholds, skip flags, or CI/hook gates"
 enforcement: hard
 ---
 

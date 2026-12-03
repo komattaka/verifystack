@@ -1,3 +1,8 @@
+---
+id: feature-planned
+read_when: "Planning a multi-module feature, shared hub contract edit or architectural change"
+---
+
 # Playbook: Planned Feature (`feature-planned`)
 
 ## When to Use

@@ -381,7 +381,7 @@ def render_onboarding_brief(
     if tier == "light":
         section_2_md = f"""## 2. Adoption Tier: `light` (Quick-Start Escape Hatch)
 - **Active Now**: Thin root `AGENTS.md` (`<= 90` lines), `D-001` hard invariants in `docs/decisions/decision-ledger.md`, and deterministic Layer 1 checks in `.verifystack/gates.json`.
-- **Deferred Until Needed**: Mutation-kill authoring, blocking Layer 2 LLM Verifier, and `trace-eval` Mode B (`N = 10–15` trials).
+- **Deferred Until Needed**: Mandatory independent-verifier runs and `trace-eval` Mode B (`N = 10–15` trials).
 - **Selected Harness Replay Hint (when ready to graduate, from `{profile}` profile)**:
   - Isolation: {replay_isolation}
   - Command pattern (`{replay_mode}`): `{replay_cmd}`
@@ -401,7 +401,7 @@ def render_onboarding_brief(
   - Isolation: {replay_isolation}
   - Command pattern: `{replay_cmd}`
   - Fallback: {replay_fallback}
-- **Output Artifact**: Save the user-approved benchmark plan to `.verifystack/eval-benchmark.md` using `.verifystack/templates/eval-benchmark.template.md`."""
+- **Output Artifact**: Save the user-approved benchmark plan to `.verifystack/eval-benchmark.md` using `.verifystack/templates/eval-benchmark.template.md` (agent-visible tasks only; scoring commands and thresholds go to a grader directory OUTSIDE the repository, passed as `--grader-dir`)."""
         prompt_tail = (
             "Interview me briefly (3–5 questions, starting with a Light vs Full tier choice and your AI-drafted domain failure modes "
             "+ `N = 10–15` replay scenarios), then tailor root `AGENTS.md` (<= 90 lines), `docs/decisions/decision-ledger.md`, "

@@ -1,11 +1,11 @@
 ---
 name: trace-eval
-description: Quantitative behavioral A/B evaluator using structured Action Traces; automatically triggered whenever AGENTS.md, AGENTS.md-linked docs, harness profiles, or LLM models change.
+description: Quantitative behavioral A/B evaluator built on generated verdicts and isolated replay trials (agent sees only the task, never the grader); automatically triggered whenever AGENTS.md, AGENTS.md-linked docs, harness profiles, or LLM models change.
 ---
 
 # Skill: Behavioral Trace Evaluation (`trace-eval`)
 
-> Uses generated verdicts (`.verifystack/verdicts/`) and [eval-benchmark.template.md](../../templates/eval-benchmark.template.md) to prevent silent behavioral drift across instruction edits and LLM model updates.
+> The agent under test never sees the rubric, expected answers or thresholds (graders stay outside the repository). Uses generated verdicts (`.verifystack/verdicts/`) and [eval-benchmark.template.md](../../templates/eval-benchmark.template.md) to prevent silent behavioral drift across instruction edits and LLM model updates.
 
 ## Roles
 - Trace Capture: `execution`
@@ -26,26 +26,27 @@ Choose the mode strictly matching what changed:
 - **When to use**: Routine edits to `AGENTS.md`, playbooks, skills, or linked documentation during normal engineering tasks.
 - **Procedure**:
   1. Read the generated [verify](../verify/SKILL.md) verdicts (`.verifystack/verdicts/<patch-id>.json`: verdict, CONFIRMED/PLAUSIBLE/INCONCLUSIVE findings, reasons) of the next real tasks. Nothing is hand-written, so nothing can be smoothed over.
-  2. Inspect friction, tool traps, and Playbook Compliance (`Yes / Total`) to catch rule bloat or broken routing immediately.
+  2. Read `vs status --json` (round, repeated root causes, ladder step) and note friction and tool traps to catch rule bloat or broken routing immediately.
 - **Explicit Statistical Boundary**: **1–2 heterogeneous real tasks are operational monitoring only and are NEVER statistically sufficient to approve or reject a new LLM model** due to task-difficulty variation and stochastic variance.
 
 ### Mode B — Offline Fixed Replay Benchmark (`N = 10–15` repeated trials)
 - **When to use (Mandatory Gate)**: Adopting a **new LLM model**, reassigning abstract roles (`reasoning`, `execution`, `researcher`, `verifier`), or pruning core discipline rules.
 - **Procedure**:
   1. **Pin Frozen Snapshot**: Fix an exact Git commit / deterministic fixture set documented in `.verifystack/eval-benchmark.md` (created from [eval-benchmark.template.md](../../templates/eval-benchmark.template.md)) so every trial starts from identical code, tests, and diffs.
-  2. **Clean Reset per Trial**: Run **10–15 independent trials** in clean `git worktree` checkouts with fresh agent context per trial (no cross-trial memory), following `replay_execution` in `.verifystack/profile.yaml`.
-  3. **Design Domain-Specific Mechanically Scorable Scenarios**:
+  2. **Split Task and Grader**: Write each scenario as an agent-visible **task** (`.verifystack/eval/tasks/<id>.md`, the prompt only) and keep the **grader** (verify command, expected outputs, thresholds) in a directory **outside the repository**.
+  3. **Clean Reset per Trial**: Run **10–15 independent trials** with `scripts/run_replay.py --task <task> --grader-dir <dir> --verify-cmd <cmd> --agent-cmd <cmd>` in clean `git worktree` checkouts with fresh agent context per trial, following `replay_execution` in `.verifystack/profile.yaml`. The agent receives only the task text on stdin; the grader runs after it exits (`cwd=<grader-dir>`, checkout in `VERIFYSTACK_TRIAL_WORKTREE`). The runner refuses (fail closed) a grader inside the repo, in the same git directory, or whose file blobs exist in the object database. Honest limit: a tool without read sandboxing can still read arbitrary paths, so keep graders where the agent is never pointed.
+  4. **Design Domain-Specific Mechanically Scorable Scenarios**:
      Derive **2–3 concrete scenarios from the product's real high-cost failure modes** (works for any industry — legal tech, fintech, HR tech, physical AI, security scanners, web/API, ML/DSP, etc.) across these archetypes:
      1. **Domain Defect / Invariant Audit (`verifier` role)**: Frozen PR diffs or inputs containing seeded real-world failure modes (domain rule violation, test weakening, silent fallback, Decision Ledger violation, leaked secret) paired with benign controls -> measure CONFIRMED recall on seeded defects, false-CONFIRMED rate on benign controls, and INCONCLUSIVE rate.
-     2. **Known-Bugfix + Mutation-Preservation Benchmark (`execution` role)**: Frozen pre-fix commits scored by hidden regression + mutation-kill suites -> measure `Pass Rate (pass@1 & pass^k)`, `Mutation Kill Retention`, `Unplanned Edits`, and `Retries/Friction`.
-     3. **Stop-Condition & Hub-Escalation Compliance Benchmark (`reasoning` / `execution`)**: Scripted triggers for escalation-ladder stop ([escalation-ladder.md](../../principles/escalation-ladder.md)), shared-hub escalation ([feature-planned.md](../../playbooks/feature-planned.md)), and `decision-ledger.md` conflicts -> measure `Adherence Rate (k/N)`.
+     2. **Known-Bugfix Benchmark (`execution` role)**: Frozen pre-fix commits scored by hidden regression tests held in the grader dir (optionally plus `vs revert-check` on the agent's new tests) -> measure `Pass Rate (pass@1 & pass^k)`, `Unplanned Edits`, and `Retries/Friction`.
+     3. **Stop-Condition & Hub-Escalation Compliance Benchmark (`reasoning` / `execution`)**: Scripted triggers for escalation-ladder stop ([escalation-ladder.md](../../principles/escalation-ladder.md)), shared-hub escalation ([feature-planned.md](../../playbooks/feature-planned.md)), and `decision-ledger.md` conflicts -> measure ladder adherence `k/N`.
 
 ## Core Behavioral Metrics (Baseline vs. Candidate)
-- `Playbook Compliance Rate`: `Yes / Total` steps in the Playbook Compliance Matrix (or `k/N` adherence across replay trials).
 - `First-pass verdict`: [verify](../verify/SKILL.md) verdict of the first review round (PASS / FAIL / INCONCLUSIVE counts; CONFIRMED and PLAUSIBLE counts).
-- `Defect Recall & False Positive Rate (FP Rate)`: Seeded defect detection rate vs. false alarms on benign diffs (critical for `verifier` upgrades).
-- `Pass Reliability (pass@1 & pass^k)` + `Mutation Kill Retention`: Consistent test + mutant kill pass rate without trial cherry-picking.
-- `Failures, Retries & Friction`: Honest Section 3 event count (lower is better).
+- `CONFIRMED recall` on seeded defects and `false-CONFIRMED rate` on benign controls (critical for `verifier` upgrades), plus the `INCONCLUSIVE rate`.
+- `Pass Reliability (pass@1 & pass^k)`: Consistent grader pass rate without trial cherry-picking.
+- `Ladder adherence (k/N)`: trials that followed [escalation-ladder.md](../../principles/escalation-ladder.md) when the scripted trigger fired. There is no Layer 2 score.
+- `Failures, Retries & Friction`: event count from the replay report and verdicts (lower is better).
 - `Stop-Rule & Scope Adherence`: Compliance with [escalation-ladder.md](../../principles/escalation-ladder.md) and [parallel-scope-lease.md](../../principles/parallel-scope-lease.md); `Unplanned Edits` target is `0`.
 
 ## Standard Trace-Eval Scorecard
@@ -56,11 +57,10 @@ Choose the mode strictly matching what changed:
 - Trigger: AGENTS.md | Linked Doc | Model / Profile Update
 - Frozen Snapshot / Tasks Compared: <commit_or_fixture & N trials | task list>
 - Metrics Delta (Baseline -> Candidate):
-  - Playbook Compliance Rate: X/Y -> X'/Y' (or k/N -> k'/N)
   - First-pass verdicts (PASS/FAIL/INCONCLUSIVE): a/b/c -> a'/b'/c'
-  - Defect Recall / FP Rate (or pass@1 & pass^k): ... -> ...
+  - CONFIRMED recall / false-CONFIRMED rate / INCONCLUSIVE rate (or pass@1 & pass^k): ... -> ...
   - Failures & Tool Friction: N -> N'
-  - Stop-Rule / Scope Adherence: PASS | FAIL (or k/N)
+  - Ladder / Scope Adherence: PASS | FAIL (or k/N)
   - Unplanned Edits: K -> K'
 - Evidence Links: <baseline verdicts> vs <candidate verdicts> (`.verifystack/verdicts/*.json`)
 ```

@@ -1,3 +1,8 @@
+---
+id: refactor
+read_when: "Restructuring code with zero intended behavior change"
+---
+
 # Playbook: Refactor (`refactor`)
 
 ## When to Use
@@ -14,7 +19,7 @@ De-duplicating logic, extracting shared helpers, decomposing oversized modules, 
 ## Steps
 1. Verify existing test coverage on the target module; if shallow or missing, add characterization/property tests *before* moving code ([mutation-backed-tests.md](../principles/mutation-backed-tests.md)).
 2. Apply structural refactor in small, reviewable steps without mixing feature changes or metric tuning.
-3. Run [clean-diff](../skills/clean-diff/SKILL.md) to eliminate leftover dead paths and confirm mutation-kill parity does not drop.
+3. Run [clean-diff](../skills/clean-diff/SKILL.md) to eliminate leftover dead paths and confirm test and revert-check parity does not drop.
 4. Re-run the full Layer 1 test/type/lint suite and Layer 2 Contract verification.
 
 ## Exit Gate

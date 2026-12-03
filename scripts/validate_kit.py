@@ -9,7 +9,8 @@ Verifies:
    (reasoning, execution, researcher, verifier), the light/standard/high `tiers`, `cross_family`
    and `orchestration: native`; the Codex profile and AGENTS.md carry no blanket delegation rule.
 4. playbooks/, skills/, principles/ never hardcode concrete commercial model IDs.
-5. principles/*.md and skills/*/SKILL.md contain required YAML frontmatter keys.
+5. principles/*.md (id, read_when, enforcement; no old `trigger`), playbooks/*.md (id, read_when) and
+   skills/*/SKILL.md contain required YAML frontmatter keys; replay commands never point at the rubric.
 6. All Python scripts and templates pass py_compile.
 7. schemas/*.json parse and use only the keywords jsonschema_lite supports.
 8. adapters/: the same file set per tool, valid runner configs, non-blocking end-of-turn
@@ -29,6 +30,7 @@ MAX_ROUTER_LINES = 90
 REQUIRED_ROLES = ("reasoning", "execution", "researcher", "verifier")
 REQUIRED_PRINCIPLES = ("escalation-ladder", "native-orchestrator-first", "independent-verifier")
 REQUIRED_TEMPLATES = ("brief.md", "verifier-brief.md")
+REQUIRED_SKILLS = ("promote-feedback",)
 BLANKET_DELEGATION = re.compile(
     r"\b(?:always|must|should|never)\s+(?:delegate|spawn|fan[- ]?out)\b|\bdelegate\s+(?:all|every|everything)\b"
     r"|\bspawn\s+(?:a\s+|an\s+)?(?:sub-?)?agents?\s+for\s+(?:every|each|all)\b",
@@ -115,6 +117,9 @@ def check_native_orchestration(kit_root: Path) -> list[str]:
             errors.append(f"principles/{name}.md is missing")
     if (kit_root / "principles" / "stop-after-two-failures.md").exists():
         errors.append("principles/stop-after-two-failures.md must be replaced by principles/escalation-ladder.md")
+    for name in REQUIRED_SKILLS:
+        if not (kit_root / "skills" / name / "SKILL.md").is_file():
+            errors.append(f"skills/{name}/SKILL.md is missing")
     for name in REQUIRED_TEMPLATES:
         if not (kit_root / "templates" / name).is_file():
             errors.append(f"templates/{name} is missing")
@@ -140,6 +145,12 @@ def check_profiles(kit_root: Path) -> list[str]:
             errors.append(f"Profile {pf.relative_to(kit_root)} missing required section 'replay_execution:'")
             continue
         replay_block = replay_match.group(0)
+        command_line = re.search(r"^[ \t]+recommended_command:.*$", replay_block, re.MULTILINE)
+        if command_line and "eval-benchmark" in command_line.group(0):
+            errors.append(
+                f"Profile {pf.relative_to(kit_root)} replay command points the agent at the eval benchmark "
+                "(the agent must get only the task; see run_replay.py --task/--grader-dir)"
+            )
         for key in REQUIRED_REPLAY_KEYS:
             if not re.search(rf"^[ \t]+{re.escape(key)}:", replay_block, re.MULTILINE):
                 errors.append(
@@ -170,13 +181,24 @@ def check_frontmatter_schemas(kit_root: Path) -> list[str]:
     principles_dir = kit_root / "principles"
     for p_file in sorted(principles_dir.glob("*.md")):
         fm = extract_frontmatter(p_file.read_text(encoding="utf-8"))
-        for key in ("id", "trigger", "enforcement"):
+        for key in ("id", "read_when", "enforcement"):
             if not fm.get(key):
                 errors.append(f"{p_file.relative_to(kit_root)} missing frontmatter key '{key}'")
+        if "trigger" in fm:
+            errors.append(f"{p_file.relative_to(kit_root)} still has the old frontmatter key 'trigger'; it is now 'read_when'")
         if fm.get("enforcement") and fm["enforcement"] not in ("soft", "hard"):
             errors.append(
                 f"{p_file.relative_to(kit_root)} invalid enforcement '{fm['enforcement']}' (expected soft|hard)"
             )
+
+    playbooks_dir = kit_root / "playbooks"
+    for pb_file in sorted(playbooks_dir.glob("*.md")) if playbooks_dir.is_dir() else []:
+        fm = extract_frontmatter(pb_file.read_text(encoding="utf-8"))
+        for key in ("id", "read_when"):
+            if not fm.get(key):
+                errors.append(f"{pb_file.relative_to(kit_root)} missing frontmatter key '{key}'")
+        if fm.get("id") and fm["id"] != pb_file.stem:
+            errors.append(f"{pb_file.relative_to(kit_root)} id {fm['id']!r} must equal the file name {pb_file.stem!r}")
 
     skills_dir = kit_root / "skills"
     skill_files = sorted(skills_dir.glob("*/SKILL.md"))

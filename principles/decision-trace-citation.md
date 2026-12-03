@@ -1,6 +1,6 @@
 ---
 id: decision-trace-citation
-trigger: "Only when choosing between 2+ meaningful implementation alternatives or invoking a Hard Principle"
+read_when: "Only when choosing between 2+ meaningful implementation alternatives or invoking a Hard Principle"
 enforcement: soft
 ---
 

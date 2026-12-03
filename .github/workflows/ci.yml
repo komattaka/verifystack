@@ -31,5 +31,5 @@ jobs:
       - name: Validate kit integrity (router budget, links, profile parity, schema)
         run: python scripts/validate_kit.py
 
-      - name: Run unit & mutation-kill tests
+      - name: Run unit tests
         run: python -m unittest discover -s tests -v

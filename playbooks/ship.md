@@ -1,3 +1,8 @@
+---
+id: ship
+read_when: "Preparing a completed change for commit and push"
+---
+
 # Playbook: Ship (`ship`)
 
 ## When to Use
@@ -11,9 +16,9 @@ Final preparation, verification, cleanup, commit, and push for any completed tas
 - Confirm `git status` contains zero unrelated scratch files, secrets, or cross-session leaks.
 
 ## Steps
-1. Run [clean-diff](../skills/clean-diff/SKILL.md) to prune unused imports, dead helpers, debug logs, and AI boilerplate — with automatic test + mutation-kill re-verification.
+1. Run [clean-diff](../skills/clean-diff/SKILL.md) to prune unused imports, dead helpers, debug logs, and AI boilerplate — with automatic test re-verification (and `vs revert-check` for new tests).
 2. Run [verify](../skills/verify/SKILL.md):
-   - **Layer 1 (Deterministic)**: unit/property/mutation tests, typecheck/build, E2E checks, and [quality_gate.template.py](../templates/quality_gate.template.py).
+   - **Layer 1 (Deterministic)**: unit/property tests (plus any mutation tool you added as a `full` entry), typecheck/build, E2E checks, and [quality_gate.template.py](../templates/quality_gate.template.py).
    - **Layer 2 (Multi-Criteria LLM Verifier)**: independent 5-criteria pass for non-trivial changes.
    - **Meta-Change Auto-Trigger**: if an LLM model, `profiles/*.yaml`, `AGENTS.md`, an `enforcement: hard` principle, or `verify`/`trace-eval` spec changed, also run [trace-eval](../skills/trace-eval/SKILL.md) automatically.
 3. Inspect `git diff --cached` / `git status` and stage **only** files belonging to the active task.

@@ -395,7 +395,9 @@ class VerifyStackTests(unittest.TestCase):
             self.assertIn("`clause_analyzer/`", full_brief)
             self.assertIn("NDA Clause Guard", full_brief)
             self.assertIn("asymmetric indemnity caps", full_brief)
-            self.assertIn('claude -p "Execute', full_brief)
+            self.assertIn("run_replay.py", full_brief)  # S7: replay command passes only the task (stdin), grader stays outside
+            self.assertIn("--grader-dir", full_brief)
+            self.assertIn('claude -p', full_brief)
             self.assertNotIn('\\"', full_brief)
             self.assertIn("eval-benchmark.template.md", full_brief)
             self.assertIn("proactively propose 2–3 mechanically scorable", full_brief)
@@ -426,7 +428,7 @@ class VerifyStackTests(unittest.TestCase):
         self.assertIn("Mode B", te_text)
         self.assertIn("10–15", te_text)
         self.assertIn("git worktree", te_text)
-        self.assertIn("False Positive Rate", te_text)
+        self.assertIn("false-CONFIRMED rate", te_text)  # S7: metrics renamed, no Layer 2 score
 
     def test_quality_gate_runs_configured_python_and_fails_cleanly_on_missing_binary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

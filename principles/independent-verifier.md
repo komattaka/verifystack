@@ -1,6 +1,5 @@
 ---
 id: independent-verifier
-trigger: "Before recording any verdict, choosing a verifier, or wiring a tool adapter or runner"
 read_when: "Before recording any verdict, choosing a verifier, or wiring a tool adapter or runner"
 enforcement: hard
 ---

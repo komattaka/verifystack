@@ -36,5 +36,5 @@ parallelism:
 replay_execution:
   mode: tool_agnostic_worktree_loop
   isolation: "Separate git worktree + fresh agent session/context per trial (no cross-trial memory)"
-  recommended_command: "git worktree add ../trial-<n> <pinned_commit> && <your_agent_cli_or_runner> --prompt-file .verifystack/eval-benchmark.md"
-  fallback: "Open N = 10-15 fresh agent sessions manually against pinned worktrees and log each run in .verifystack/eval-benchmark.md"
+  recommended_command: "python3 .verifystack/scripts/run_replay.py --commit <pinned_commit> --task .verifystack/eval/tasks/<id>.md --grader-dir <dir-outside-the-repo> --verify-cmd \"<grader command>\" --trials <N> --agent-cmd \"<agent CLI that reads its prompt from stdin>\""
+  fallback: "Open N = 10-15 fresh agent sessions manually on pinned worktrees; give each only the task text and keep graders outside the repository"

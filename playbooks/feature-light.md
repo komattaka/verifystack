@@ -1,3 +1,8 @@
+---
+id: feature-light
+read_when: "Adding an isolated UI or single-module feature that does not touch a shared hub contract"
+---
+
 # Playbook: Lightweight Feature (`feature-light`)
 
 ## When to Use

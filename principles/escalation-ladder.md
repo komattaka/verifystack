@@ -1,6 +1,5 @@
 ---
 id: escalation-ladder
-trigger: "When a review or Layer 1 gate fails, or the same root cause comes back after a fix"
 read_when: "When a review or Layer 1 gate fails, or the same root cause comes back after a fix"
 enforcement: hard
 ---

@@ -1,6 +1,6 @@
 ---
 id: prove-it-works
-trigger: "Before claiming any bugfix, feature, build, or refactor is complete"
+read_when: "Before claiming any bugfix, feature, build, or refactor is complete"
 enforcement: hard
 ---
 

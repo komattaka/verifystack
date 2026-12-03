@@ -37,5 +37,5 @@ parallelism:
 replay_execution:
   mode: exec_cli_worktree_loop
   isolation: "One fresh git worktree + non-interactive exec invocation per trial (no shared thread state)"
-  recommended_command: "git worktree add ../trial-<n> <pinned_commit> && codex exec -C ../trial-<n> \"Execute .verifystack/eval-benchmark.md scenario <id> and report metrics\""
-  fallback: "Start N = 10-15 new isolated Codex threads against pinned worktrees and record results in .verifystack/eval-benchmark.md"
+  recommended_command: "python3 .verifystack/scripts/run_replay.py --commit <pinned_commit> --task .verifystack/eval/tasks/<id>.md --grader-dir <dir-outside-the-repo> --verify-cmd \"<grader command>\" --trials <N> --agent-cmd \"codex exec -\""
+  fallback: "Start N = 10-15 new isolated Codex threads on pinned worktrees; give each only the task text and keep graders outside the repository"

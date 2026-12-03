@@ -1,3 +1,8 @@
+---
+id: experiment
+read_when: "Tuning a model, scoring heuristic, latency or any change judged by a benchmark metric"
+---
+
 # Playbook: Experiment & Numeric Optimization (`experiment`)
 
 ## When to Use

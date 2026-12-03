@@ -1,6 +1,6 @@
 ---
 id: no-silent-fallback
-trigger: "Whenever optional dependencies, models, external services, or strict config paths fail"
+read_when: "Whenever optional dependencies, models, external services, or strict config paths fail"
 enforcement: hard
 ---
 

@@ -111,6 +111,13 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_ci = sub.add_parser("ci", help="CI: vs gate --full, plus vs verdict check when verdict.storage is committed")
     p_ci.add_argument("--base", default=None, help="base ref (default resolution in design §3.2)")
+
+    p_rc = sub.add_parser("revert-check", help="new tests must fail on the base code (substitute for mutation testing, not mutation testing)")
+    p_rc.add_argument("--base", default=None, help="base ref (default resolution in design §3.2)")
+    p_rc.add_argument("--tests", action="append", default=[], metavar="PATH", help="changed test file (repeatable; default: detected by name)")
+    p_rc.add_argument("--timeout", type=int, default=900, help="seconds before the test command is killed (INCONCLUSIVE)")
+    p_rc.add_argument("--test-cmd", dest="test_cmd", nargs=argparse.REMAINDER, required=True, metavar="ARGV",
+                      help="the test command (argv, must be last), run on the base code with head's test files")
     return parser
 
 
@@ -142,6 +149,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         from verifystack import review
 
         return review.prepare(Path.cwd(), staged=args.staged, base=args.base, threat_model=args.threat_model)
+    if args.command == "revert-check":
+        from verifystack import revertcheck
+
+        return revertcheck.run(Path.cwd(), args.test_cmd, base=args.base, tests=args.tests, timeout=args.timeout)
     if args.command == "status":
         from verifystack import status
 

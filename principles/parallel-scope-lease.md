@@ -1,6 +1,6 @@
 ---
 id: parallel-scope-lease
-trigger: "Whenever running concurrent team edits or multi-session parallel AI sessions"
+read_when: "Whenever running concurrent team edits or multi-session parallel AI sessions"
 enforcement: hard
 ---
 

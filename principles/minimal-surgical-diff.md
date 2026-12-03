@@ -1,6 +1,6 @@
 ---
 id: minimal-surgical-diff
-trigger: "During any code edit or review"
+read_when: "During any code edit or review"
 enforcement: soft
 ---
 

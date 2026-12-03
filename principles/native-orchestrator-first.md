@@ -1,6 +1,5 @@
 ---
 id: native-orchestrator-first
-trigger: "When deciding how to split work across agents, models or parallel runs"
 read_when: "When deciding how to split work across agents, models or parallel runs"
 enforcement: soft
 ---

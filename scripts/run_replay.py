@@ -5,6 +5,15 @@ Minimal Offline Multi-Trial Replay Runner for `trace-eval` Mode B (stdlib only).
 Executes N independent trials against a pinned Git commit inside clean detached
 `git worktree` checkouts with zero cross-trial state leakage, scores each trial
 mechanically via `--verify-cmd`, and computes `pass@1` and `pass^k`.
+
+Grader isolation (design v0.5 §3.8): with `--grader-dir` and `--task`, the agent under
+test receives ONLY the task text on stdin. The grader (verify command, expected outputs,
+thresholds) lives outside the repository, runs after the agent exits with
+`cwd=<grader-dir>`, and finds the trial checkout in `VERIFYSTACK_TRIAL_WORKTREE`. The run
+is refused (fail closed) when the grader directory is inside the repository or shares its
+git directory, or when any grader file's blob already exists in the repository's object
+database (a grader that was ever committed). Honest limit: a tool without read sandboxing
+can still read arbitrary paths, so keep graders where the agent is never pointed.
 """
 
 from __future__ import annotations
@@ -40,6 +49,65 @@ def resolve_commit_sha(repo_root: Path, commit: str) -> str:
     return res.stdout.strip()
 
 
+class GraderLeakError(ValueError):
+    """The grader is not isolated from the agent under test. Never a pass: the run is refused."""
+
+
+def _is_inside(path: Path, parent: Path) -> bool:
+    return path == parent or parent in path.parents
+
+
+def _git_common_dir(path: Path) -> Path | None:
+    res = _run_git(path, "rev-parse", "--git-common-dir")
+    if res.returncode != 0 or not res.stdout.strip():
+        return None
+    return (path / res.stdout.strip()).resolve()
+
+
+def _blob_in_odb(repo_root: Path, file_path: Path, rel: str) -> str | None:
+    """Return a leak description when this file's blob (raw or filtered) exists in the object database."""
+    hashes = []
+    for extra in (["--no-filters"], ["--path=" + rel]):
+        res = _run_git(repo_root, "hash-object", *extra, "--", str(file_path))
+        if res.returncode != 0 or not res.stdout.strip():
+            raise GraderLeakError(f"cannot hash grader file {rel}: {res.stderr.strip()}")
+        hashes.append(res.stdout.strip())
+    for blob in dict.fromkeys(hashes):
+        if _run_git(repo_root, "cat-file", "-e", blob).returncode == 0:
+            return f"grader file {rel} (blob {blob[:12]}) exists in the repository object database"
+    return None
+
+
+def check_grader_isolation(repo_root: Path, grader_dir: Path, task_path: Path | None = None) -> Path:
+    """Fail-closed leak check; returns the resolved grader directory."""
+    repo_root = repo_root.resolve()
+    if not grader_dir.is_dir():
+        raise GraderLeakError(f"--grader-dir {grader_dir} is not a directory")
+    grader = grader_dir.resolve()
+    if _is_inside(grader, repo_root) or _is_inside(repo_root, grader):
+        raise GraderLeakError(f"grader dir {grader} overlaps the repository {repo_root}; keep graders outside the repo")
+    gcommon = _git_common_dir(grader)
+    if gcommon is not None and gcommon == _git_common_dir(repo_root):
+        raise GraderLeakError("grader dir belongs to the same git repository (a linked worktree?); keep it elsewhere")
+    if task_path is not None and _is_inside(task_path.resolve(), grader):
+        raise GraderLeakError("the task file is inside the grader dir; the agent-visible task must live outside it")
+    files = []
+    for path in sorted(grader.rglob("*")):
+        if path.is_symlink():
+            raise GraderLeakError(f"grader dir contains a symlink ({path.name}); refusing, its target cannot be verified")
+        if path.is_file():
+            files.append(path)
+    if not files:
+        raise GraderLeakError(f"grader dir {grader} holds no files; nothing to grade with")
+    for path in files:
+        if path.stat().st_size == 0:
+            continue  # the empty blob exists in every repository and carries no answer
+        leak = _blob_in_odb(repo_root, path, path.relative_to(grader).as_posix())
+        if leak:
+            raise GraderLeakError(leak + "; the agent could read it from history")
+    return grader
+
+
 def run_replay(
     repo_root: Path,
     commit: str,
@@ -47,14 +115,30 @@ def run_replay(
     verify_cmd: str,
     agent_cmd: str | None = None,
     dry_run: bool = False,
+    grader_dir: Path | None = None,
+    task: Path | None = None,
 ) -> dict[str, Any]:
     if trials < 1:
         raise ValueError(f"--trials must be >= 1 (got {trials})")
     if not verify_cmd.strip():
         raise ValueError("--verify-cmd must be non-empty")
+    if (grader_dir is None) != (task is None):
+        raise ValueError("--grader-dir and --task go together (the agent gets only the task; the grader stays outside)")
 
     repo_root = repo_root.resolve()
     resolved_sha = resolve_commit_sha(repo_root, commit)
+    grader: Path | None = None
+    task_text: str | None = None
+    if grader_dir is not None and task is not None:
+        if not (agent_cmd and agent_cmd.strip()):
+            raise ValueError("--grader-dir/--task need --agent-cmd (the agent that receives the task on stdin)")
+        grader = check_grader_isolation(repo_root, grader_dir, task)
+        try:
+            task_text = task.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise ValueError(f"cannot read --task {task}: {exc}") from exc
+        if not task_text.strip():
+            raise ValueError("--task is empty")
 
     if dry_run:
         return {
@@ -63,6 +147,7 @@ def run_replay(
             "trials": trials,
             "verify_cmd": verify_cmd,
             "agent_cmd": agent_cmd,
+            "grader_isolated": grader is not None,
             "dry_run": True,
             "pass_at_1": None,
             "pass_all_k": None,
@@ -94,6 +179,8 @@ def run_replay(
                     cwd=wt_dir,
                     env=trial_env,
                     shell=True,
+                    input=task_text if task_text is not None else None,
+                    stdin=None if task_text is not None else subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
                     encoding="utf-8",
@@ -105,10 +192,15 @@ def run_replay(
                     note = f"agent_cmd exited {agent_rc}"
 
             if agent_rc is None or agent_rc == 0:
+                verify_env = dict(trial_env)
+                verify_cwd = wt_dir
+                if grader is not None:
+                    verify_env["VERIFYSTACK_TRIAL_WORKTREE"] = str(wt_dir)
+                    verify_cwd = grader
                 v_proc = subprocess.run(
                     verify_cmd,
-                    cwd=wt_dir,
-                    env=trial_env,
+                    cwd=verify_cwd,
+                    env=verify_env,
                     shell=True,
                     capture_output=True,
                     text=True,
@@ -149,6 +241,7 @@ def run_replay(
         "trials": trials,
         "verify_cmd": verify_cmd,
         "agent_cmd": agent_cmd,
+        "grader_isolated": grader is not None,
         "dry_run": False,
         "passed_count": passed_count,
         "pass_at_1": pass_at_1,
@@ -167,6 +260,8 @@ def format_markdown(summary: dict[str, Any]) -> str:
     ]
     if summary.get("agent_cmd"):
         lines.append(f"- **Agent Command**: `{summary['agent_cmd']}`")
+    if summary.get("grader_isolated"):
+        lines.append("- **Grader**: isolated outside the repository; the agent saw only the task text")
     if summary["dry_run"]:
         lines.append("- **Status**: Dry-run validated cleanly (no worktrees created).")
         return "\n".join(lines)
@@ -197,6 +292,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--trials", type=int, default=None, help="Number of isolated worktree trials")
     parser.add_argument("--verify-cmd", default=None, help="Deterministic mechanical scoring command")
     parser.add_argument("--agent-cmd", default=None, help="Optional agent command executed before verify-cmd")
+    parser.add_argument("--grader-dir", type=Path, default=None, help="grader directory OUTSIDE the repo (verify-cmd runs there, after the agent)")
+    parser.add_argument("--task", type=Path, default=None, help="task file; its text is the agent's only stdin (needs --grader-dir)")
     parser.add_argument("--output-json", type=Path, default=None, help="Optional path to write JSON summary")
     parser.add_argument("--dry-run", action="store_true", help="Validate commit and print plan without running trials")
     args = parser.parse_args(argv)
@@ -204,6 +301,10 @@ def main(argv: list[str] | None = None) -> int:
     manifest_data: dict[str, Any] = {}
     if args.manifest is not None:
         manifest_data = json.loads(args.manifest.read_text(encoding="utf-8"))
+    grader_dir = args.grader_dir if args.grader_dir is not None else (
+        Path(manifest_data["grader_dir"]) if manifest_data.get("grader_dir") else None
+    )
+    task = args.task if args.task is not None else (Path(manifest_data["task"]) if manifest_data.get("task") else None)
 
     commit = args.commit or manifest_data.get("commit") or "HEAD"
     trials = args.trials if args.trials is not None else int(manifest_data.get("trials", 10))
@@ -213,14 +314,20 @@ def main(argv: list[str] | None = None) -> int:
     if not verify_cmd:
         parser.error("--verify-cmd is required (directly or via --manifest)")
 
-    summary = run_replay(
-        repo_root=args.repo_root,
-        commit=commit,
-        trials=trials,
-        verify_cmd=verify_cmd,
-        agent_cmd=agent_cmd,
-        dry_run=args.dry_run,
-    )
+    try:
+        summary = run_replay(
+            repo_root=args.repo_root,
+            commit=commit,
+            trials=trials,
+            verify_cmd=verify_cmd,
+            agent_cmd=agent_cmd,
+            dry_run=args.dry_run,
+            grader_dir=grader_dir,
+            task=task,
+        )
+    except ValueError as exc:  # includes GraderLeakError: refused, fail closed
+        sys.stderr.write(f"run_replay: refused: {exc}\n")
+        return 3
     print(format_markdown(summary))
     if args.output_json is not None:
         args.output_json.parent.mkdir(parents=True, exist_ok=True)
