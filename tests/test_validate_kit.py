@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -23,6 +25,13 @@ from install_into_repo import install_into_repo  # noqa: E402
 from init_project import init_project  # noqa: E402
 from preflight import analyze_preflight  # noqa: E402
 from run_replay import run_replay  # noqa: E402
+
+
+def _py_for_shell() -> str:
+    """The running interpreter, quoted for the shell used by subprocess(shell=True)."""
+    if os.name == "nt":
+        return subprocess.list2cmdline([sys.executable])
+    return shlex.quote(sys.executable)
 
 
 def _load_template_module(name: str, path: Path):
@@ -438,6 +447,17 @@ class VerifyStackTests(unittest.TestCase):
             self.assertEqual(score, 100.0)
             self.assertTrue(any(c.name == "gate_cmd_1" and c.passed for c in checks))
 
+            # `python3` is remapped to the running interpreter too (hand-written gates on Windows)
+            self.assertEqual(quality_gate_mod._resolve_command(["python3", "-V"]), [sys.executable, "-V"])
+            self.assertEqual(quality_gate_mod._resolve_command(["python", "-V"]), [sys.executable, "-V"])
+            gates_path.write_text(
+                json.dumps({"quality_gate_commands": [["python3", "-c", "print('ok')"]]}),
+                encoding="utf-8",
+            )
+            ok3, _, checks3 = quality_gate_mod.evaluate_gate(repo, static_only=False)
+            self.assertTrue(ok3)
+            self.assertTrue(any(c.name == "gate_cmd_1" and c.passed for c in checks3))
+
             gates_path.write_text(
                 json.dumps({"quality_gate_commands": [["definitely_missing_bin_xyz_999", "--version"]]}),
                 encoding="utf-8",
@@ -546,7 +566,7 @@ class VerifyStackTests(unittest.TestCase):
             subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
             subprocess.run(["git", "commit", "-m", "seed"], cwd=repo, check=True, capture_output=True)
 
-            dry = run_replay(repo, "HEAD", trials=2, verify_cmd="python -c \"import pathlib; assert pathlib.Path('check.txt').exists()\"", dry_run=True)
+            dry = run_replay(repo, "HEAD", trials=2, verify_cmd=f"{_py_for_shell()} -c \"import pathlib; assert pathlib.Path('check.txt').exists()\"", dry_run=True)
             self.assertTrue(dry["dry_run"])
 
             # Mutate check.txt via agent_cmd in each trial; verify_cmd proves fresh worktree starts clean every trial
@@ -554,8 +574,8 @@ class VerifyStackTests(unittest.TestCase):
                 repo,
                 "HEAD",
                 trials=2,
-                agent_cmd="python -c \"import pathlib; p = pathlib.Path('dirty_marker.txt'); assert not p.exists(); p.write_text('trial')\"",
-                verify_cmd="python -c \"import pathlib; assert pathlib.Path('dirty_marker.txt').exists()\"",
+                agent_cmd=f"{_py_for_shell()} -c \"import pathlib; p = pathlib.Path('dirty_marker.txt'); assert not p.exists(); p.write_text('trial')\"",
+                verify_cmd=f"{_py_for_shell()} -c \"import pathlib; assert pathlib.Path('dirty_marker.txt').exists()\"",
             )
             self.assertEqual(res["passed_count"], 2)
             self.assertEqual(res["pass_at_1"], 1.0)

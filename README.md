@@ -52,10 +52,14 @@ flowchart LR
 
 ## Quick Start
 
+**Prerequisites**: Python 3.9+ (stdlib only for the kit itself). The test commands in your project's `.verifystack/gates.json` (e.g. `pytest`) run in the interpreter that runs `quality_gate.py`, so install your project's test dependencies there.
+
+> Commands below use `python3` (macOS/Linux). On Windows, use `py -3` (or `python`) instead, e.g. `py -3 scripts/validate_kit.py`.
+
 ### 1. Validate the Kit Yourself
 ```bash
-python scripts/validate_kit.py
-python -m unittest discover -s tests -v
+python3 scripts/validate_kit.py
+python3 -m unittest discover -s tests -v   # takes a few minutes
 ```
 
 ### 2. Two-Step Harness-Agnostic Onboarding
@@ -63,10 +67,10 @@ Works identically with **Antigravity, Claude Code, Codex, Cursor, or any AI codi
 
 1. **Pre-scan & Install `.verifystack/` Non-Destructively**:
 ```bash
-python scripts/init_project.py --target /path/to/your-repo --profile generic --dry-run
-python scripts/init_project.py --target /path/to/your-repo --profile generic --write-gates
+python3 scripts/init_project.py --target /path/to/your-repo --profile generic --dry-run
+python3 scripts/init_project.py --target /path/to/your-repo --profile generic --write-gates
 # Want a minimal starter first? Use the Light escape hatch:
-python scripts/init_project.py --target /path/to/your-repo --profile generic --tier light --write-gates
+python3 scripts/init_project.py --target /path/to/your-repo --profile generic --tier light --write-gates
 ```
    - Supported `--profile` tools (works with both `scripts/init_project.py` and [install_into_repo.py](templates/install_into_repo.py)):
 
@@ -78,7 +82,9 @@ python scripts/init_project.py --target /path/to/your-repo --profile generic --t
      | `codex` | OpenAI Codex CLI / IDE | `.agents/skills` | [profiles/codex.yaml](profiles/codex.yaml) |
      | `cursor` | Cursor | `.cursor/skills` *(or rules)* | [profiles/cursor.yaml](profiles/cursor.yaml) |
 
-   - Use `python templates/install_into_repo.py --target /path/to/your-repo --profile <name>` directly for non-interactive upgrades/syncs, or add your own `profiles/<tool>.yaml` defining the 4 abstract roles.
+   - Use `python3 templates/install_into_repo.py --target /path/to/your-repo --profile <name>` directly for non-interactive upgrades/syncs, or add your own `profiles/<tool>.yaml` defining the 4 abstract roles.
+   - `gates.json` keeps the portable token `python` (or `python3`) as the first element of a command; `quality_gate.py` maps it to the interpreter running the gate (`sys.executable`), so the same file works on macOS, Linux and Windows.
+   - `scripts/run_replay.py` runs `--agent-cmd` / `--verify-cmd` strings through the OS shell (`sh` on macOS/Linux, `cmd.exe` on Windows), so write them in that shell's syntax.
    - Add `--skills-dir .agents/skills` (or `.claude/skills`, `.cursor/skills`) to mirror portable skills with rewritten links while preserving existing domain skills.
    - Add `--tier light` for a quick-start **escape hatch** (`AGENTS.md`, `D-001` invariants, and existing Layer 1 checks only, deferring mutation kills, blocking Layer 2 Verifier, and `N = 10–15` Mode B replay until needed).
 2. **Tailor to Your Product via Any Agent**:

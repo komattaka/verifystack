@@ -87,6 +87,8 @@ def _detect_python(target_repo: Path, notes: list[str]) -> tuple[bool, list[list
 
     combined = "\n".join(_read_text_safe(p).lower() for p in py_manifests)
     cmds: list[list[str]] = []
+    # Portable token: quality_gate.py remaps a leading `python`/`python3` to the
+    # interpreter running the gate (sys.executable), so gates.json works on any OS.
     if "pytest" in combined or (target_repo / "pytest.ini").is_file():
         cmds.append(["python", "-m", "pytest", "-q"])
     elif _has_test_files(target_repo, "test_*.py"):
@@ -351,7 +353,7 @@ def render_onboarding_brief(
             "Confirm Light Mode (or switch to Full Mode if requested), propose top domain failure modes and `D-001` invariants "
             "from this codebase, then configure root `AGENTS.md` (<= 90 lines), `docs/decisions/decision-ledger.md`, "
             "`.verifystack/gates.json`, and a Deferred `.verifystack/eval-benchmark.md` without overwriting my existing work, "
-            "and verify with `python .verifystack/quality_gate.py --repo-root .`."
+            "and verify with `python3 .verifystack/quality_gate.py --repo-root .` (Windows: `py -3 .verifystack/quality_gate.py --repo-root .`)."
         )
     else:
         section_2_md = f"""## 2. AI-Proposed Offline Replay Benchmark (`trace-eval` Mode B, N = 10–15 Trials)
@@ -366,7 +368,7 @@ def render_onboarding_brief(
             "Interview me briefly (3–5 questions, starting with a Light vs Full tier choice and your AI-drafted domain failure modes "
             "+ `N = 10–15` replay scenarios), then tailor root `AGENTS.md` (<= 90 lines), `docs/decisions/decision-ledger.md`, "
             "`.verifystack/gates.json`, and `.verifystack/eval-benchmark.md` without overwriting my existing work, "
-            "and verify everything with `python .verifystack/quality_gate.py --repo-root .`."
+            "and verify everything with `python3 .verifystack/quality_gate.py --repo-root .` (Windows: `py -3 .verifystack/quality_gate.py --repo-root .`)."
         )
 
     return f"""# verifystack Onboarding Brief (`{detected["repo_name"]}`)

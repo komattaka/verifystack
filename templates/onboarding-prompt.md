@@ -1,6 +1,6 @@
 # Agent-Agnostic Project Onboarding Prompt (`verifystack`)
 
-> Paste this prompt into **any** AI coding agent (Antigravity, Claude Code, Codex, Cursor, or another tool) after running `python scripts/init_project.py --target <repo>`. Zero vendor-specific CLI commands are required.
+> Paste this prompt into **any** AI coding agent (Antigravity, Claude Code, Codex, Cursor, or another tool) after running `python3 scripts/init_project.py --target <repo>` (Windows: `py -3 scripts/init_project.py ...`). Zero vendor-specific CLI commands are required.
 
 ```markdown
 You are onboarding `verifystack` into this repository. Inspect the codebase carefully and propose concrete, domain-tailored drafts first so the user only confirms or adjusts (never force the user to invent eval designs from scratch), and never overwrite existing human decisions or domain code.
@@ -40,8 +40,8 @@ After the user confirms:
 
 ## Phase 4 — Verify & Hand Back
 Run:
-- `python .verifystack/quality_gate.py --repo-root . --static-only`
-- `python .verifystack/quality_gate.py --repo-root .` (once `.verifystack/gates.json` is configured)
+- `python3 .verifystack/quality_gate.py --repo-root . --static-only` (Windows: `py -3 ...`)
+- `python3 .verifystack/quality_gate.py --repo-root .` (once `.verifystack/gates.json` is configured; Windows: `py -3 ...`)
 - Confirm root `AGENTS.md` has `<= 90` lines and every relative link resolves.
 Report exact outputs cleanly.
 ```
