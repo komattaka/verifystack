@@ -505,86 +505,108 @@ class WorseTests(unittest.TestCase):
 # --------------------------------------------------------------------------- Windows: no bash on PATH
 
 
-def _bash_free_git_dir() -> Optional[Path]:
-    """A directory holding git.exe and neither bash.exe nor sh.exe (Git for Windows cmd/ or mingw64/bin)."""
-    candidates: List[Path] = []
-    found = shutil.which("git")
-    if found:
-        candidates.append(Path(found).resolve().parent)
+def _real_git_exe() -> Optional[Path]:
+    """Git for Windows' real ``<root>/mingw64/bin/git.exe`` (not the ``cmd/`` or ``bin/`` wrapper).
+
+    ``cmd/git.exe`` and ``bin/git.exe`` are the launcher built from MINGW-packages
+    ``mingw-w64-git/git-wrapper.c``: its ``setup_environment()`` unconditionally sets
+    ``MSYSTEM`` and prepends ``<root>/mingw64/bin;<root>/usr/bin;%HOME%/bin`` to ``PATH``
+    before starting the real git, so every hook it runs sees ``usr/bin`` (bash.exe, sh.exe).
+    The real binary only prepends when ``MSYSTEM`` is unset (``compat/mingw.c``
+    ``setup_windows_environment``, ``ENSURE_MSYSTEM_IS_SET``).
+    """
     proc = subprocess.run(["git", "--exec-path"], capture_output=True, text=True)
-    if proc.returncode == 0 and proc.stdout.strip():
-        exec_path = Path(proc.stdout.strip())  # <root>/mingw64/libexec/git-core
-        git_root = exec_path.parents[2]
-        candidates += [git_root / "cmd", git_root / "mingw64" / "bin", exec_path]
-    for cand in candidates:
-        names = {p.name.lower() for p in cand.iterdir()} if cand.is_dir() else set()
-        if "git.exe" in names and not names & {"bash.exe", "sh.exe"}:
-            return cand
-    return None
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    exec_path = Path(proc.stdout.strip())  # <root>/mingw64/libexec/git-core
+    exe = exec_path.parent.parent / "bin" / "git.exe"  # <root>/mingw64/bin/git.exe
+    return exe if exe.is_file() else None
+
+
+def _no_bash_in(directory: Path) -> bool:
+    names = {p.name.lower() for p in directory.iterdir()} if directory.is_dir() else set()
+    return not names & {"bash.exe", "sh.exe"}
 
 
 @unittest.skipUnless(IS_WINDOWS, "Windows-only: real git commit/push through the Python shim without bash")
 class WindowsNoBashTests(HookRepoCase):
-    """D4 proof. On Windows this must run and fail loudly when it cannot be exercised; it never skips."""
+    """D4 proof. On Windows this must run and fail loudly when it cannot be exercised; it never skips.
+
+    git is the real ``mingw64/bin/git.exe``, called by absolute path with ``MSYSTEM`` set and a
+    ``PATH`` of only the test's Python directory and that git directory; git itself prepends
+    only its exec-path (``exec-cmd.c`` ``setup_path``), also checked bash-free. The pre-commit
+    gate probes the ``PATH`` the hook really received. The push goes through the ``ext::``
+    transport, which starts ``git receive-pack`` without a shell, so with no ``sh`` reachable
+    the push can only succeed if neither git nor the pre-push shim needs one.
+    """
 
     gates_extra = {
         "pre_commit_commands": [
             ["python", "-c", "import os, shutil, sys; found = [shutil.which(n) for n in ('bash', 'sh')]; "
-             "probe = os.environ.get('VS_PROBE'); probe and open(probe, 'a').write(repr(found) + '\\n'); "
+             "probe = os.environ.get('VS_PROBE'); "
+             "probe and open(probe, 'a').write(repr(found) + '\\t' + os.environ.get('PATH', '') + '\\n'); "
              "sys.exit(3 if any(found) else 0)"]
         ]
     }
 
     def test_real_commit_and_push_through_python_shim_without_bash(self) -> None:
-        git_dir = _bash_free_git_dir()
-        self.assertIsNotNone(git_dir, "no git.exe directory without bash.exe/sh.exe found; cannot prove D4")
+        git_exe = _real_git_exe()
+        self.assertIsNotNone(git_exe, "real mingw64/bin/git.exe not found; cannot prove D4")
+        assert git_exe is not None
+        exec_path = Path(
+            subprocess.run([str(git_exe), "--exec-path"], capture_output=True, text=True, check=True).stdout.strip()
+        )
         py_dir = Path(sys.executable).resolve().parent
         self.assertTrue((py_dir / "python.exe").is_file(), f"python.exe not found next to {sys.executable}")
-        path = os.pathsep.join([str(py_dir), str(git_dir)])
+        for directory in (git_exe.parent, exec_path, py_dir):
+            self.assertTrue(_no_bash_in(directory), f"{directory} holds bash.exe or sh.exe; cannot prove D4")
+        path = os.pathsep.join([str(py_dir), str(git_exe.parent)])
         self.assertIsNone(shutil.which("bash", path=path), path)
         self.assertIsNone(shutil.which("sh", path=path), path)
-        env = dict(self.env)
-        for key in list(env):
-            if key.upper() == "PATH":
-                del env[key]
-        env["PATH"] = path
-        env.pop("MSYSTEM", None)
-        # For the commit, MSYSTEM keeps Git for Windows from prepending its own usr/bin (where bash
-        # lives) to the PATH it hands the hook, so the probe above proves the hook ran without bash.
+        env = {k: v for k, v in self.env.items() if k.upper() not in ("PATH", "MSYSTEM")}
+        # MSYSTEM set: the real git.exe then leaves PATH as given (plus its exec-path).
         probe = self.out / "probe.txt"
-        commit_env = dict(env, MSYSTEM="MINGW64", VS_PROBE=str(probe))
+        env.update(PATH=path, MSYSTEM="MINGW64", VS_PROBE=str(probe))
 
-        self.ok(self.vs("hooks", "install", env=commit_env))
+        def git(*args: str) -> subprocess.CompletedProcess:
+            return subprocess.run([str(git_exe), *args], cwd=str(self.repo), env=env, capture_output=True)
+
+        def probed() -> List[str]:
+            return probe.read_text(encoding="utf-8").splitlines() if probe.exists() else []
+
+        self.ok(self.vs("hooks", "install", env=env))
         shim = (self.hooks_dir() / "pre-push").read_text(encoding="utf-8")
         self.assertTrue(shim.startswith("#!/usr/bin/python\n"), shim)
 
         # pre-commit really runs: a secret is blocked by the fast gate.
         self.write("src/leak.py", b"KEY = 'AKIA" + b"ABCDEFGHIJKLMNOP'\n")
-        self.run_git(self.repo, "add", "-A", env=commit_env)
-        proc = self.run_git(self.repo, "commit", "-q", "-m", "leak", env=commit_env)
+        self.ok(git("add", "-A"))
+        proc = git("commit", "-q", "-m", "leak")
         self.assertNotEqual(proc.returncode, 0, self.text(proc))
         self.assertIn("pre-commit blocked by the fast gate", self.text(proc))
         (self.repo / "src" / "leak.py").unlink()
-        self.run_git(self.repo, "add", "-A", env=commit_env)
+        self.ok(git("add", "-A"))
 
         # A clean commit passes the fast gate, including the "no bash on the hook's PATH" probe.
         self.write("src/app.py", b"x = 2\n")
-        self.run_git(self.repo, "add", "-A", env=commit_env)
-        proc = self.run_git(self.repo, "commit", "-q", "-m", "change", env=commit_env)
-        self.assertEqual(proc.returncode, 0, self.text(proc))
-        seen = probe.read_text(encoding="utf-8").splitlines()  # written by the hook's gate command
-        self.assertTrue(seen and set(seen) == {"[None, None]"}, seen)
+        self.ok(git("add", "-A"))
+        proc = git("commit", "-q", "-m", "change")
+        self.assertEqual(proc.returncode, 0, f"{self.text(proc)}\nprobe: {probed()}")
+        seen = probed()  # written by the hook's gate command: "<[bash, sh]>\t<hook PATH>"
+        self.assertTrue(seen and {line.split("\t", 1)[0] for line in seen} == {"[None, None]"}, seen)
         head = self.git("rev-parse", "HEAD")
 
-        # git's own local-path transport runs `git-receive-pack '<path>'` through `sh -c`
-        # (run-command.c prepare_shell_cmd), so the push leaves MSYSTEM unset and lets git find
-        # its bundled sh itself. The PATH given to git still has no bash; the hook is the Python shim.
-
-        proc = self.push("main", env=env)
+        # Push without any shell: ext:: runs `git receive-pack <path>` directly (builtin/remote-ext.c
+        # run_child has no use_shell), unlike the plain local transport's `sh -c git-receive-pack`.
+        remote = self.remote.resolve().as_posix()
+        self.assertNotIn(" ", remote, "ext:: URLs split on spaces; temp path must not contain one")
+        self.ok(git("config", "protocol.ext.allow", "always"))
+        self.ok(git("remote", "set-url", "--push", "origin", f"ext::git %s {remote}"))
+        proc = git("push", "origin", "main")
         self.assertNotEqual(proc.returncode, 0, self.text(proc))
         self.assertIn("no valid PASS verdict", self.text(proc))
         self.record_pass(env=env)
-        proc = self.push("main", env=env)
+        proc = git("push", "origin", "main")
         self.assertEqual(proc.returncode, 0, self.text(proc))
         self.assertEqual(self.remote_sha("main"), head)
 
