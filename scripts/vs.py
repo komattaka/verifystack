@@ -71,6 +71,24 @@ def _build_parser() -> argparse.ArgumentParser:
     chk_scope.add_argument("--base", default=None)
     chk_scope.add_argument("--staged", action="store_true")
     p_chk.add_argument("--ref", default=None, metavar="SHA", help="check this commit instead of HEAD (range scope)")
+
+    p_hooks = sub.add_parser("hooks", help="opt-in git hooks: install|uninstall|status")
+    hsub = p_hooks.add_subparsers(dest="hooks_command", metavar="<install|uninstall|status>", parser_class=_Parser)
+    hsub.required = True
+    for name in ("install", "uninstall"):
+        p_h = hsub.add_parser(name, help=f"{name} the pre-commit and/or pre-push shims (default: both)")
+        p_h.add_argument("--pre-commit", action="store_true")
+        p_h.add_argument("--pre-push", action="store_true")
+        if name == "install":
+            p_h.add_argument("--chain", action="store_true", help="keep an existing hook as <name>.local, run first")
+    hsub.add_parser("status", help="show installed shims, interpreter, and chained hooks")
+
+    p_hook = sub.add_parser("hook", help="called by the git hook shims")
+    p_hook.add_argument("name", choices=("pre-commit", "pre-push"))
+    p_hook.add_argument("hook_args", nargs=argparse.REMAINDER)
+
+    p_ci = sub.add_parser("ci", help="CI: vs gate --full, plus vs verdict check when verdict.storage is committed")
+    p_ci.add_argument("--base", default=None, help="base ref (default resolution in design §3.2)")
     return parser
 
 
@@ -93,6 +111,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         from verifystack import review
 
         return review.prepare(Path.cwd(), staged=args.staged, base=args.base, threat_model=args.threat_model)
+    if args.command in ("hooks", "hook", "ci"):
+        from verifystack import hooks
+
+        if args.command == "ci":
+            return hooks.ci(Path.cwd(), base=args.base)
+        if args.command == "hook":
+            return hooks.run_hook(Path.cwd(), args.name, args.hook_args)
+        if args.hooks_command == "status":
+            return hooks.status(Path.cwd())
+        if args.hooks_command == "uninstall":
+            return hooks.uninstall(Path.cwd(), args.pre_commit, args.pre_push)
+        return hooks.install(Path.cwd(), args.pre_commit, args.pre_push, args.chain)
     if args.command == "verdict":
         from verifystack import verdict
 

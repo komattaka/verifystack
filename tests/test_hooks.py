@@ -1,0 +1,593 @@
+#!/usr/bin/env python3
+"""S4 enforcement: git hook shims, `vs hook pre-commit|pre-push`, `vs ci` (design v0.5 §3.4).
+
+Every test uses a temporary repository with a bare remote and an isolated HOME and global
+git config; the user's own git configuration is never read or written.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Dict, List, Optional
+from unittest import mock
+
+KIT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(KIT_ROOT / "scripts"))
+sys.path.insert(0, str(KIT_ROOT / "templates"))
+
+from verifystack import findings, hooks  # noqa: E402
+from install_into_repo import render_gitignore  # noqa: E402
+
+CATS = list(findings.CATEGORIES)
+IS_WINDOWS = os.name == "nt"
+
+
+def _copy_core(repo: Path) -> None:
+    """The installed layout the shims call: .verifystack/scripts/{vs.py,verifystack/} + schemas/."""
+    vs_dir = repo / ".verifystack"
+    (vs_dir / "scripts").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(KIT_ROOT / "scripts" / "vs.py", vs_dir / "scripts" / "vs.py")
+    shutil.copytree(
+        KIT_ROOT / "scripts" / "verifystack",
+        vs_dir / "scripts" / "verifystack",
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+    shutil.copytree(KIT_ROOT / "schemas", vs_dir / "schemas")
+
+
+class HookRepoCase(unittest.TestCase):
+    storage = "local"
+    gates_extra: Dict[str, object] = {}
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.mkdtemp(prefix="vs-s4-")
+        self.addCleanup(shutil.rmtree, self._tmp, True)
+        self.root = Path(self._tmp)
+        home = self.root / "home"
+        home.mkdir()
+        gitconfig = home / ".gitconfig"
+        gitconfig.write_bytes(
+            b"[user]\n\tname = CI\n\temail = ci@example.com\n"
+            b"[commit]\n\tgpgsign = false\n[tag]\n\tgpgsign = false\n"
+            b"[core]\n\tautocrlf = false\n[init]\n\tdefaultBranch = main\n"
+        )
+        self.env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+        self.env.update(
+            {
+                "HOME": str(home),
+                "USERPROFILE": str(home),
+                "XDG_CONFIG_HOME": str(home / ".config"),
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": str(gitconfig),
+                "GIT_TERMINAL_PROMPT": "0",
+                "PYTHONDONTWRITEBYTECODE": "1",
+            }
+        )
+        self.env.pop("VERIFYSTACK_BASE", None)
+        patcher = mock.patch.dict(os.environ, self.env, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.out = self.root / "out"
+        self.out.mkdir()
+        self.remote = self.root / "remote.git"
+        self.run_git(self.root, "init", "-q", "--bare", str(self.remote))
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.git("init", "-q", "-b", "main")
+        _copy_core(self.repo)
+        self.write(".verifystack/.gitignore", render_gitignore(self.storage).encode("utf-8"))
+        self.write_gates()
+        self.write("docs/decisions/decision-ledger.md", (KIT_ROOT / "templates" / "decision-ledger.md").read_bytes())
+        self.write("src/app.py", b"x = 1\n")
+        self.commit("base")
+        self.git("remote", "add", "origin", str(self.remote))
+        self.git("push", "-q", "origin", "main")
+        self.git("remote", "set-head", "origin", "main")
+
+    # ---- helpers
+
+    def run_git(self, cwd: Path, *args: str, env: Optional[Dict[str, str]] = None) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", *args], cwd=str(cwd), env=env or self.env, capture_output=True)
+
+    def git(self, *args: str) -> str:
+        proc = self.run_git(self.repo, *args)
+        if proc.returncode != 0:
+            raise AssertionError(f"git {args}: {self.text(proc)}")
+        return proc.stdout.decode("utf-8", "replace").strip()
+
+    @staticmethod
+    def text(proc: subprocess.CompletedProcess) -> str:
+        return proc.stdout.decode("utf-8", "replace") + proc.stderr.decode("utf-8", "replace")
+
+    def write(self, rel: str, data: bytes) -> None:
+        path = self.repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+    def write_gates(self, **extra: object) -> None:
+        config: Dict[str, object] = {"quality_gate_commands": []}
+        config.update(self.gates_extra)
+        config.update(extra)
+        if self.storage == "committed":
+            config["verdict"] = {"storage": "committed"}
+        self.write(".verifystack/gates.json", (json.dumps(config, indent=2) + "\n").encode("utf-8"))
+
+    def commit(self, msg: str, *extra: str) -> str:
+        self.git("add", "-A")
+        self.git("commit", "-q", *extra, "-m", msg)
+        return self.git("rev-parse", "HEAD")
+
+    def vs(self, *args: str, env: Optional[Dict[str, str]] = None) -> subprocess.CompletedProcess:
+        installed = self.repo / ".verifystack" / "scripts" / "vs.py"
+        return subprocess.run(
+            [sys.executable, str(installed), *args], cwd=str(self.repo), env=env or self.env, capture_output=True
+        )
+
+    def ok(self, proc: subprocess.CompletedProcess) -> str:
+        self.assertEqual(proc.returncode, 0, self.text(proc))
+        return self.text(proc)
+
+    def push(self, *args: str, env: Optional[Dict[str, str]] = None) -> subprocess.CompletedProcess:
+        return self.run_git(self.repo, "push", "origin", *args, env=env)
+
+    def remote_sha(self, ref: str) -> Optional[str]:
+        proc = self.run_git(self.remote, "rev-parse", "--verify", "--quiet", ref)
+        return proc.stdout.decode().strip() or None
+
+    def hooks_dir(self) -> Path:
+        return self.repo / ".git" / "hooks"
+
+    def record_pass(self, base: str = "origin/main", env: Optional[Dict[str, str]] = None) -> str:
+        """Full gate, a clean findings document, and `vs verdict record` for HEAD against base."""
+        self.ok(self.vs("gate", "--full", "--base", base, env=env))
+        proc = self.vs("patch-id", "--json", "--base", base, env=env)
+        self.ok(proc)
+        info = json.loads(proc.stdout.decode("utf-8"))
+        patch = info["patch_id"]
+        paths = sorted(self.git("diff", "--name-only", f"{info['base']['sha']}..HEAD").splitlines())
+        paths = [p for p in paths if not p.startswith(".verifystack/verdicts/")]
+        doc = {
+            "schema": "verifystack/findings@1",
+            "patch_id": patch,
+            "verifier": {"tool": "fake", "model": "m", "model_family": "fam-v", "tier": "standard"},
+            "coverage": {"paths_reviewed": paths, "categories_checked": CATS},
+            "findings": [],
+            "summary": "reviewed",
+        }
+        src = self.out / f"findings-{patch[:12]}.json"
+        src.write_text(json.dumps(doc), encoding="utf-8")
+        self.ok(
+            self.vs(
+                "verdict", "record", "--from", str(src), "--author-tool", "fake", "--author-model", "m",
+                "--author-tier", "standard", "--base", base, env=env,
+            )
+        )
+        self.ok(self.vs("verdict", "check", "--base", base, env=env))
+        return patch
+
+
+# --------------------------------------------------------------------------- pre-push
+
+
+class PrePushTests(HookRepoCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.ok(self.vs("hooks", "install"))
+
+    def test_push_without_verdict_rejected_with_pass_accepted_after_amend_rejected(self) -> None:
+        self.write("src/app.py", b"x = 2\n")
+        head = self.commit("change")  # pre-commit (fast gate) runs and passes
+        before = self.remote_sha("main")
+
+        proc = self.push("main")
+        out = self.text(proc)
+        self.assertNotEqual(proc.returncode, 0, out)
+        self.assertIn("push blocked", out)
+        self.assertIn("no valid PASS verdict", out)
+        self.assertIn("gate --full --base", out)  # exact next commands
+        self.assertIn("verdict record --from", out)
+        self.assertEqual(self.remote_sha("main"), before)
+
+        self.record_pass()
+        proc = self.push("main")
+        self.assertEqual(proc.returncode, 0, self.text(proc))
+        self.assertIn("verdict PASS", self.text(proc))
+        self.assertEqual(self.remote_sha("main"), head)
+
+        self.write("src/app.py", b"x = 3\n")
+        self.commit("next")
+        self.record_pass()
+        self.write("src/app.py", b"x = 4\n")
+        amended = self.commit("next, amended", "--amend")
+        proc = self.push("main")
+        self.assertNotEqual(proc.returncode, 0, self.text(proc))
+        self.assertIn("no valid PASS verdict", self.text(proc))
+        self.assertEqual(self.remote_sha("main"), head)
+        self.record_pass()
+        self.ok(self.push("main"))
+        self.assertEqual(self.remote_sha("main"), amended)
+
+    def test_push_of_a_non_head_ref_checks_that_ref(self) -> None:
+        self.git("checkout", "-q", "-b", "side")
+        self.write("src/side.py", b"y = 1\n")
+        side = self.commit("side work")
+        self.record_pass()
+        self.git("checkout", "-q", "main")
+        self.write("src/app.py", b"x = 9\n")
+        self.commit("unverified main work")
+
+        # HEAD (main) has no verdict, the pushed ref (side) has one: accepted.
+        proc = self.push("side")
+        self.assertEqual(proc.returncode, 0, self.text(proc))
+        self.assertEqual(self.remote_sha("side"), side)
+
+        # HEAD (side) has a verdict, the pushed ref (main) has none: rejected.
+        self.git("checkout", "-q", "side")
+        proc = self.push("main")
+        out = self.text(proc)
+        self.assertNotEqual(proc.returncode, 0, out)
+        self.assertIn("refs/heads/main", out)
+        self.assertIn("git switch main", out)  # the next commands verify HEAD, so switch first
+
+    def test_deletion_and_empty_diff_pass(self) -> None:
+        self.git("branch", "same")
+        proc = self.push("same")  # same commit as origin/main: empty patch-id
+        self.assertEqual(proc.returncode, 0, self.text(proc))
+        self.assertIn("nothing to verify", self.text(proc))
+        proc = self.push(":same")
+        self.assertEqual(proc.returncode, 0, self.text(proc))
+        self.assertIn("deletion", self.text(proc))
+
+    def test_hand_edited_verdict_is_rejected(self) -> None:
+        self.write("src/app.py", b"x = 5\n")
+        self.commit("change")
+        patch = self.record_pass()
+        path = self.repo / ".verifystack" / "verdicts" / f"{patch}.json"
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        doc["warnings"] = []
+        doc["verdict_reasons"] = ["edited"]
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        proc = self.push("main")
+        self.assertNotEqual(proc.returncode, 0, self.text(proc))
+
+    def test_unresolvable_base_blocks(self) -> None:
+        self.git("checkout", "-q", "-b", "orphan-base")
+        self.git("remote", "set-head", "origin", "--delete")
+        self.write("src/new.py", b"z = 1\n")
+        self.commit("new branch work")
+        proc = self.push("orphan-base")
+        out = self.text(proc)
+        self.assertNotEqual(proc.returncode, 0, out)
+        self.assertIn("INCONCLUSIVE", out)
+        self.assertIsNone(self.remote_sha("orphan-base"))
+
+    def test_shim_records_interpreter_and_reexecs_vs(self) -> None:
+        for name in hooks.HOOK_NAMES:
+            path = self.hooks_dir() / name
+            text = path.read_text(encoding="utf-8")
+            self.assertTrue(text.startswith(hooks.shim_shebang()), text)
+            self.assertLessEqual(len(text.splitlines()), 10)
+            self.assertEqual(hooks.shim_interpreter(path), os.path.abspath(sys.executable))
+            self.assertIn(f"'hook', {name!r}", text)
+            if not IS_WINDOWS:
+                self.assertTrue(os.access(str(path), os.X_OK))
+        status = self.ok(self.vs("hooks", "status"))
+        self.assertIn("pre-push: verifystack shim", status)
+        self.assertEqual(hooks.render_shim("pre-push", "C:\\Py\\python.exe", windows=True).splitlines()[0],
+                         "#!/usr/bin/python")
+        self.assertEqual(hooks.render_shim("pre-push", "/x", windows=False).splitlines()[0], "#!/usr/bin/env python3")
+
+
+# --------------------------------------------------------------------------- install, chain, uninstall
+
+
+_FOREIGN = (
+    "#!/usr/bin/env python3\n"
+    "import sys\n"
+    "data = sys.stdin.read()\n"
+    "open({marker!r}, 'a').write('ran %s\\n' % len(data.splitlines()))\n"
+    "sys.exit({code})\n"
+)
+
+
+class InstallTests(HookRepoCase):
+    def foreign(self, name: str, code: int = 0) -> Path:
+        marker = self.out / f"{name}-{code}.marker"
+        path = self.hooks_dir() / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(_FOREIGN.format(marker=str(marker), code=code), encoding="utf-8")
+        if not IS_WINDOWS:
+            os.chmod(str(path), 0o755)
+        return marker
+
+    def test_existing_hook_makes_install_refuse(self) -> None:
+        self.foreign("pre-push")
+        original = (self.hooks_dir() / "pre-push").read_bytes()
+        proc = self.vs("hooks", "install")
+        self.assertEqual(proc.returncode, 3, self.text(proc))
+        self.assertIn("--chain", self.text(proc))
+        self.assertEqual((self.hooks_dir() / "pre-push").read_bytes(), original)
+        self.assertFalse((self.hooks_dir() / "pre-commit").exists())  # nothing half-installed
+
+    def test_core_hooks_path_makes_install_refuse_even_with_chain(self) -> None:
+        self.git("config", "core.hooksPath", ".githooks")
+        for extra in ((), ("--chain",)):
+            proc = self.vs("hooks", "install", *extra)
+            self.assertEqual(proc.returncode, 3, self.text(proc))
+            self.assertIn("core.hooksPath", self.text(proc))
+        self.assertFalse((self.hooks_dir() / "pre-push").exists())
+        self.assertIn("core.hooksPath", self.ok(self.vs("hooks", "status")))
+
+    def test_chain_runs_the_old_hook_first_then_verifystack(self) -> None:
+        marker = self.foreign("pre-push")
+        original = (self.hooks_dir() / "pre-push").read_bytes()
+        out = self.ok(self.vs("hooks", "install", "--pre-push", "--chain"))
+        self.assertIn("pre-push.local", out)
+        self.assertEqual((self.hooks_dir() / "pre-push.local").read_bytes(), original)
+        self.assertTrue(hooks.is_shim(self.hooks_dir() / "pre-push"))
+        self.assertFalse((self.hooks_dir() / "pre-commit").exists())
+        self.assertIn("chained pre-push.local runs first", self.ok(self.vs("hooks", "status")))
+
+        self.write("src/app.py", b"x = 2\n")
+        self.commit("change")
+        proc = self.push("main")  # old hook passes, verifystack blocks (no verdict)
+        self.assertNotEqual(proc.returncode, 0, self.text(proc))
+        self.assertIn("no valid PASS verdict", self.text(proc))
+        self.assertEqual(marker.read_text(encoding="utf-8"), "ran 1\n")  # it got the stdin lines
+
+        self.record_pass()
+        self.ok(self.push("main"))  # both pass
+        self.assertEqual(marker.read_text(encoding="utf-8"), "ran 1\nran 1\n")
+
+    def test_failing_chained_hook_blocks_before_verifystack_runs(self) -> None:
+        self.foreign("pre-push", code=1)
+        self.ok(self.vs("hooks", "install", "--chain"))
+        self.write("src/app.py", b"x = 2\n")
+        self.commit("change")
+        self.record_pass()
+        proc = self.push("main")
+        out = self.text(proc)
+        self.assertNotEqual(proc.returncode, 0, out)
+        self.assertIn("chained hook pre-push.local failed", out)
+        self.assertNotIn("verdict PASS", out)  # verifystack did not run after the failure
+
+    def test_chain_on_pre_commit_and_uninstall_restores(self) -> None:
+        marker = self.foreign("pre-commit")
+        original = (self.hooks_dir() / "pre-commit").read_bytes()
+        self.ok(self.vs("hooks", "install", "--pre-commit", "--chain"))
+        self.write("src/app.py", b"x = 2\n")
+        self.commit("change")
+        self.assertEqual(marker.read_text(encoding="utf-8"), "ran 0\n")
+        self.ok(self.vs("hooks", "uninstall"))
+        self.assertEqual((self.hooks_dir() / "pre-commit").read_bytes(), original)
+        self.assertFalse((self.hooks_dir() / "pre-commit.local").exists())
+
+    def test_reinstall_is_idempotent_and_uninstall_leaves_foreign_hooks(self) -> None:
+        self.ok(self.vs("hooks", "install"))
+        self.ok(self.vs("hooks", "install"))  # our own shim is not an "existing hook"
+        self.ok(self.vs("hooks", "uninstall", "--pre-push"))
+        self.assertFalse((self.hooks_dir() / "pre-push").exists())
+        self.assertTrue((self.hooks_dir() / "pre-commit").exists())
+        self.foreign("pre-push")
+        out = self.ok(self.vs("hooks", "uninstall"))
+        self.assertIn("left in place", out)
+        self.assertTrue((self.hooks_dir() / "pre-push").exists())
+
+    def test_pre_commit_runs_the_fast_gate(self) -> None:
+        self.ok(self.vs("hooks", "install", "--pre-commit"))
+        self.write("src/leak.py", b"KEY = 'AKIA" + b"ABCDEFGHIJKLMNOP'\n")
+        self.git("add", "-A")
+        proc = self.run_git(self.repo, "commit", "-q", "-m", "leak")
+        out = self.text(proc)
+        self.assertNotEqual(proc.returncode, 0, out)
+        self.assertIn("pre-commit blocked by the fast gate", out)
+        self.assertEqual(self.git("rev-list", "--count", "HEAD"), "1")
+
+    def test_pre_commit_enforce_at_commit_requires_a_staged_verdict(self) -> None:
+        self.write_gates(verdict={"enforce_at": "commit"})
+        self.commit("enforce at commit")
+        self.ok(self.vs("hooks", "install", "--pre-commit"))
+        self.write("src/app.py", b"x = 2\n")
+        self.git("add", "-A")
+        proc = self.run_git(self.repo, "commit", "-q", "-m", "unverified")
+        self.assertNotEqual(proc.returncode, 0, self.text(proc))
+        self.assertIn("gate --full --staged", self.text(proc))
+
+
+class InstallerHintTests(unittest.TestCase):
+    def test_installer_prints_the_hint_and_never_installs_hooks(self) -> None:
+        import install_into_repo
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "t"
+            target.mkdir()
+            subprocess.run(["git", "init", "-q", str(target)], capture_output=True, check=True,
+                           env={**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull})
+            with mock.patch("sys.stdout") as out:
+                rc = install_into_repo.main(["--target", str(target), "--profile", "generic"])
+            self.assertEqual(rc, 0)
+            printed = "".join(str(c.args[0]) for c in out.write.call_args_list)
+            self.assertIn("vs.py hooks install", printed)
+            hooks_dir = target / ".git" / "hooks"
+            for name in hooks.HOOK_NAMES:
+                self.assertFalse((hooks_dir / name).exists(), name)
+            self.assertTrue((target / ".verifystack" / "templates" / "ci" / "github-actions.verifystack.yml").is_file())
+
+
+# --------------------------------------------------------------------------- vs ci
+
+
+class CiLocalStorageTests(HookRepoCase):
+    def test_gate_only_and_never_reported_verified(self) -> None:
+        self.write("src/app.py", b"x = 2\n")
+        self.commit("change")
+        out = self.ok(self.vs("ci", "--base", "origin/main"))
+        self.assertIn("not checked (storage=local)", out)
+        self.assertNotIn("verdict PASS", out)
+
+    def test_failing_gate_fails_ci(self) -> None:
+        self.write_gates(quality_gate_commands=[["python", "-c", "import sys; sys.exit(1)"]])
+        self.commit("failing gate")
+        proc = self.vs("ci", "--base", "origin/main")
+        self.assertEqual(proc.returncode, 1, self.text(proc))
+
+
+class CiCommittedStorageTests(HookRepoCase):
+    storage = "committed"
+
+    def test_requires_a_committed_pass_verdict(self) -> None:
+        self.write("src/app.py", b"x = 2\n")
+        self.commit("change")
+        proc = self.vs("ci", "--base", "origin/main")
+        self.assertEqual(proc.returncode, 2, self.text(proc))
+        self.assertIn("no valid committed PASS verdict", self.text(proc))
+
+        patch = self.record_pass()
+        rel = f".verifystack/verdicts/{patch}.json"
+        proc = self.vs("ci", "--base", "origin/main")  # verdict present but not committed
+        self.assertEqual(proc.returncode, 2, self.text(proc))
+        self.assertIn("not committed", self.text(proc))
+
+        self.git("add", rel)
+        self.git("commit", "-q", "-m", "verdict")  # excluded from the patch-id
+        proc = self.vs("patch-id", "--json", "--base", "origin/main")
+        self.assertEqual(json.loads(proc.stdout.decode("utf-8"))["patch_id"], patch)
+        out = self.ok(self.vs("ci", "--base", "origin/main"))
+        self.assertIn("verdict PASS (storage=committed)", out)
+
+        # A fresh clone (like CI) has only the committed evidence and still passes.
+        base_sha = self.remote_sha("main")
+        clone = self.root / "clone"
+        self.run_git(self.root, "clone", "-q", str(self.repo), str(clone))
+        self.assertFalse((clone / ".verifystack" / "run").exists())
+        proc = subprocess.run(
+            [sys.executable, str(clone / ".verifystack" / "scripts" / "vs.py"), "ci", "--base", base_sha],
+            cwd=str(clone), env=self.env, capture_output=True,
+        )
+        self.assertEqual(proc.returncode, 0, self.text(proc))
+
+        self.write(".verifystack/verdicts/notes.json", b"{}\n")
+        self.commit("stray file")
+        proc = self.vs("ci", "--base", "origin/main")
+        self.assertEqual(proc.returncode, 2, self.text(proc))
+        self.assertIn("notes.json is not named <patch_id>.json", self.text(proc))
+
+    def test_both_must_pass(self) -> None:
+        self.write("src/app.py", b"x = 2\n")
+        self.commit("change")
+        patch = self.record_pass()
+        self.git("add", f".verifystack/verdicts/{patch}.json")
+        self.git("commit", "-q", "-m", "verdict")
+        self.ok(self.vs("ci", "--base", "origin/main"))
+        self.write_gates(quality_gate_commands=[["python", "-c", "import sys; sys.exit(1)"]])
+        self.commit("break the gate")  # also changes gates.json, so the verdict goes stale
+        proc = self.vs("ci", "--base", "origin/main")
+        self.assertEqual(proc.returncode, 1, self.text(proc))
+        self.assertIn("verdict INCONCLUSIVE", self.text(proc))
+
+
+class WorseTests(unittest.TestCase):
+    def test_worst_exit_wins(self) -> None:
+        self.assertEqual(hooks.worse(0, 0), 0)
+        self.assertEqual(hooks.worse(0, 2), 2)
+        self.assertEqual(hooks.worse(2, 1), 1)
+        self.assertEqual(hooks.worse(3, 2), 3)
+        self.assertEqual(hooks.worse(0, 7), 7)
+
+
+# --------------------------------------------------------------------------- Windows: no bash on PATH
+
+
+def _bash_free_git_dir() -> Optional[Path]:
+    """A directory holding git.exe and neither bash.exe nor sh.exe (Git for Windows cmd/ or mingw64/bin)."""
+    candidates: List[Path] = []
+    found = shutil.which("git")
+    if found:
+        candidates.append(Path(found).resolve().parent)
+    proc = subprocess.run(["git", "--exec-path"], capture_output=True, text=True)
+    if proc.returncode == 0 and proc.stdout.strip():
+        exec_path = Path(proc.stdout.strip())  # <root>/mingw64/libexec/git-core
+        git_root = exec_path.parents[2]
+        candidates += [git_root / "cmd", git_root / "mingw64" / "bin", exec_path]
+    for cand in candidates:
+        names = {p.name.lower() for p in cand.iterdir()} if cand.is_dir() else set()
+        if "git.exe" in names and not names & {"bash.exe", "sh.exe"}:
+            return cand
+    return None
+
+
+@unittest.skipUnless(IS_WINDOWS, "Windows-only: real git commit/push through the Python shim without bash")
+class WindowsNoBashTests(HookRepoCase):
+    """D4 proof. On Windows this must run and fail loudly when it cannot be exercised; it never skips."""
+
+    gates_extra = {
+        "pre_commit_commands": [
+            ["python", "-c", "import os, shutil, sys; found = [shutil.which(n) for n in ('bash', 'sh')]; "
+             "probe = os.environ.get('VS_PROBE'); probe and open(probe, 'a').write(repr(found) + '\\n'); "
+             "sys.exit(3 if any(found) else 0)"]
+        ]
+    }
+
+    def test_real_commit_and_push_through_python_shim_without_bash(self) -> None:
+        git_dir = _bash_free_git_dir()
+        self.assertIsNotNone(git_dir, "no git.exe directory without bash.exe/sh.exe found; cannot prove D4")
+        py_dir = Path(sys.executable).resolve().parent
+        self.assertTrue((py_dir / "python.exe").is_file(), f"python.exe not found next to {sys.executable}")
+        path = os.pathsep.join([str(py_dir), str(git_dir)])
+        self.assertIsNone(shutil.which("bash", path=path), path)
+        self.assertIsNone(shutil.which("sh", path=path), path)
+        env = dict(self.env)
+        for key in list(env):
+            if key.upper() == "PATH":
+                del env[key]
+        env["PATH"] = path
+        env.pop("MSYSTEM", None)
+        # For the commit, MSYSTEM keeps Git for Windows from prepending its own usr/bin (where bash
+        # lives) to the PATH it hands the hook, so the probe above proves the hook ran without bash.
+        probe = self.out / "probe.txt"
+        commit_env = dict(env, MSYSTEM="MINGW64", VS_PROBE=str(probe))
+
+        self.ok(self.vs("hooks", "install", env=commit_env))
+        shim = (self.hooks_dir() / "pre-push").read_text(encoding="utf-8")
+        self.assertTrue(shim.startswith("#!/usr/bin/python\n"), shim)
+
+        # pre-commit really runs: a secret is blocked by the fast gate.
+        self.write("src/leak.py", b"KEY = 'AKIA" + b"ABCDEFGHIJKLMNOP'\n")
+        self.run_git(self.repo, "add", "-A", env=commit_env)
+        proc = self.run_git(self.repo, "commit", "-q", "-m", "leak", env=commit_env)
+        self.assertNotEqual(proc.returncode, 0, self.text(proc))
+        self.assertIn("pre-commit blocked by the fast gate", self.text(proc))
+        (self.repo / "src" / "leak.py").unlink()
+        self.run_git(self.repo, "add", "-A", env=commit_env)
+
+        # A clean commit passes the fast gate, including the "no bash on the hook's PATH" probe.
+        self.write("src/app.py", b"x = 2\n")
+        self.run_git(self.repo, "add", "-A", env=commit_env)
+        proc = self.run_git(self.repo, "commit", "-q", "-m", "change", env=commit_env)
+        self.assertEqual(proc.returncode, 0, self.text(proc))
+        seen = probe.read_text(encoding="utf-8").splitlines()  # written by the hook's gate command
+        self.assertTrue(seen and set(seen) == {"[None, None]"}, seen)
+        head = self.git("rev-parse", "HEAD")
+
+        # git's own local-path transport runs `git-receive-pack '<path>'` through `sh -c`
+        # (run-command.c prepare_shell_cmd), so the push leaves MSYSTEM unset and lets git find
+        # its bundled sh itself. The PATH given to git still has no bash; the hook is the Python shim.
+
+        proc = self.push("main", env=env)
+        self.assertNotEqual(proc.returncode, 0, self.text(proc))
+        self.assertIn("no valid PASS verdict", self.text(proc))
+        self.record_pass(env=env)
+        proc = self.push("main", env=env)
+        self.assertEqual(proc.returncode, 0, self.text(proc))
+        self.assertEqual(self.remote_sha("main"), head)
+
+
+if __name__ == "__main__":
+    unittest.main()

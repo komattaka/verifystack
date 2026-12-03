@@ -24,7 +24,7 @@ TEMPLATES_DIR = KIT_ROOT / "templates"
 if str(TEMPLATES_DIR) not in sys.path:
     sys.path.insert(0, str(TEMPLATES_DIR))
 
-from install_into_repo import install_into_repo  # noqa: E402
+from install_into_repo import HOOKS_HINT, install_into_repo  # noqa: E402
 
 SKIP_DIRS = {
     ".git",
@@ -571,6 +571,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(f"  Generated files:     {result['written_files']}")
         print("  Next: paste the prompt from .verifystack/onboarding-brief.md into your AI coding agent.")
+        print(HOOKS_HINT)
     return 0
 
 

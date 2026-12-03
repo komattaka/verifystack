@@ -94,6 +94,13 @@ def render_gitignore(storage: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+# Hooks are never auto-installed (design v0.5 §3.4, §6); the installer only prints this hint.
+HOOKS_HINT = (
+    "  Optional git hooks (opt-in, never auto-installed): "
+    "python3 .verifystack/scripts/vs.py hooks install   (Windows: py -3 .verifystack\\scripts\\vs.py hooks install)"
+)
+
+
 def install_into_repo(
     kit_root: Path,
     target_repo: Path,
@@ -237,6 +244,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  Copied/updated generic files: {len(result['copied'])}")
     print(f"  Created starter templates:    {len(result['created_templates'])} -> {result['created_templates']}")
     print(f"  Preserved existing project:   {len(result['preserved'])} -> {result['preserved']}")
+    print(HOOKS_HINT)
     return 0
 
 

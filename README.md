@@ -48,7 +48,7 @@ flowchart LR
 | [schemas/](schemas/findings.schema.json) | `verifystack/findings@1` (verifier output) and `verifystack/verdict@1` (code output) | JSON Schema subset checked by `jsonschema_lite.py`; verdicts stay local and git-ignored by default |
 | [scripts/init_project.py](scripts/init_project.py) | Harness-agnostic project onboarding CLI | Auto-detects stack/commands/hubs & emits tailored onboarding brief |
 | [scripts/validate_kit.py](scripts/validate_kit.py) | Self-integrity validator (zero third-party deps) | Checks line budget, broken links, profile parity, zero leaked model IDs |
-| [scripts/vs.py](scripts/vs.py) | v0.5 portable core (in progress; installed to `.verifystack/scripts/`) | `vs patch-id`, `vs diff` (pinned diff, `git patch-id --verbatim`), `vs gate --fast\|--full`, `vs review --prepare`, `vs verdict record\|check`; exit 0 PASS, 1 FAIL, 2 INCONCLUSIVE, 3 config error |
+| [scripts/vs.py](scripts/vs.py) | v0.5 portable core (in progress; installed to `.verifystack/scripts/`) | `vs patch-id`, `vs diff` (pinned diff, `git patch-id --verbatim`), `vs gate --fast\|--full`, `vs review --prepare`, `vs verdict record\|check`, `vs hooks install\|uninstall\|status`, `vs hook pre-commit\|pre-push`, `vs ci`; exit 0 PASS, 1 FAIL, 2 INCONCLUSIVE, 3 config error |
 
 ---
 
@@ -93,7 +93,18 @@ python3 scripts/init_project.py --target /path/to/your-repo --profile generic --
 2. **Tailor to Your Product via Any Agent**:
    Open your coding agent in `/path/to/your-repo` and paste the short prompt generated in `.verifystack/onboarding-brief.md` (backed by [onboarding-prompt.md](templates/onboarding-prompt.md)). Using the repository's factual scan signals and `.verifystack/profile.yaml`, your AI proactively proposes high-cost failure modes, hard invariants (`D-001`), and a domain-tailored `.verifystack/eval-benchmark.md` ([eval-benchmark.template.md](templates/eval-benchmark.template.md)) for you to confirm in 3–5 questions.
 
-### 3. Behavioral Evaluation (`trace-eval`): Online Telemetry vs. Offline 10–15-Trial Replay
+### 3. Enforcement: Git Hooks and CI (opt-in)
+Only git hooks and CI block; tool hooks are reminders. The installer never installs hooks, it only prints the command:
+```bash
+python3 .verifystack/scripts/vs.py hooks install          # pre-commit + pre-push (or --pre-commit / --pre-push)
+python3 .verifystack/scripts/vs.py hooks install --chain  # keep an existing hook as <name>.local; it runs first
+python3 .verifystack/scripts/vs.py ci --base origin/main  # any CI: full gate (+ committed verdict check)
+```
+- Shims are ~10-line Python files in `$(git rev-parse --git-common-dir)/hooks/` that re-exec `.verifystack/scripts/vs.py hook <name>` with the interpreter that installed them, so no `bash` is needed (Windows included). An existing hook or a set `core.hooksPath` makes install refuse.
+- `pre-commit` runs `vs gate --fast` (plus a staged-verdict check when `verdict.enforce_at` is `"commit"`); `pre-push` requires a valid PASS verdict for each pushed ref's own commit and prints the exact next commands when it blocks.
+- `vs ci` checks the verdict only with `verdict.storage: "committed"`; with the default local storage CI re-runs the full gate and never reports the change as verified. Example workflow: [github-actions.verifystack.yml](templates/ci/github-actions.verifystack.yml).
+
+### 4. Behavioral Evaluation (`trace-eval`): Online Telemetry vs. Offline 10–15-Trial Replay
 Prompt rules and new LLM versions suffer from stochastic variance; 1–2 heterogeneous tasks are not enough to judge a model upgrade:
 - **Mode A — Online Operational Telemetry (`N = 1–3` real tasks)**: Reads the generated verdicts (`.verifystack/verdicts/`) when updating `AGENTS.md`, playbooks, or skills to catch workflow friction early.
 - **Mode B — Offline Fixed Replay Benchmark (`N = 10–15` repeated trials)**: Mandatory before adopting a new LLM or pruning core rules (optional/deferred in `light` tier). Resets `git worktree` (or the harness workflow defined in `replay_execution` inside `profiles/*.yaml`) to frozen snapshots and scores AI-proposed domain scenarios recorded in [eval-benchmark.template.md](templates/eval-benchmark.template.md) (`Defect Recall`, `FP Rate`, `pass@1`, `pass^k`, `Stop-Rule Adherence k/N`). See [trace-eval/SKILL.md](skills/trace-eval/SKILL.md).
