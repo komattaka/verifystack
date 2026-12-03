@@ -308,7 +308,8 @@ def starter_gates(detected: dict[str, Any]) -> dict[str, Any]:
 
 NO_REMOTE_NOTE = (
     "No git remote: there is no base ref, so the starter gates.json sets verdict.enforce_at to "
-    "\"commit\" (stage the change, then use --staged). After adding a remote, switch back to "
+    "\"commit\": vs commands then default to the staged scope (stage the change and verify it "
+    "before committing). After adding a remote, switch back to "
     "\"push\" or set verdict.base."
 )
 

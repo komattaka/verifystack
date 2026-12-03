@@ -448,7 +448,14 @@ def compute(doc: Dict[str, Any], gates_sha256: Optional[str], citer: Citer) -> O
                 add("INCONCLUSIVE", f"finding {f['id']} INCONCLUSIVE: {f['downgrade_reason']}")
     # Row: runner exit or status shows refusal, denial, or error -> INCONCLUSIVE
     runner = doc.get("runner")
-    if isinstance(runner, dict) and runner.get("outcome") != "ok":
+    if isinstance(runner, dict) and runner.get("outcome") == "recovered":
+        # D9: the run finished with a result despite denied tool calls. The rows above
+        # already make an incomplete, invalid or unbound findings document INCONCLUSIVE.
+        warnings.append(
+            f"verifier runner recovered from {runner.get('denials', '?')} denied tool call(s);"
+            " some probes did not run (see .verifystack/run/<patch-id>/runner.stdout)"
+        )
+    elif isinstance(runner, dict) and runner.get("outcome") != "ok":
         add(
             "INCONCLUSIVE",
             f"verifier runner {runner.get('outcome')} (exit {runner.get('exit')}, status {runner.get('status')})",

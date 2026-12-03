@@ -151,7 +151,7 @@ def repo_toplevel(cwd: Path) -> Path:
     return Path(out)
 
 
-def _gates_base(toplevel: Path) -> Optional[str]:
+def _gates_verdict(toplevel: Path) -> Optional[dict]:
     path = toplevel / GATES_RELPATH
     if not path.is_file():
         return None
@@ -166,7 +166,12 @@ def _gates_base(toplevel: Path) -> Optional[str]:
         return None
     if not isinstance(verdict, dict):
         raise PatchIdError(f"{GATES_RELPATH.as_posix()}: 'verdict' must be an object")
-    base = verdict.get("base")
+    return verdict
+
+
+def _gates_base(toplevel: Path) -> Optional[str]:
+    verdict = _gates_verdict(toplevel)
+    base = verdict.get("base") if verdict else None
     if base is None:
         return None
     if not isinstance(base, str) or not base.strip():
@@ -174,11 +179,34 @@ def _gates_base(toplevel: Path) -> Optional[str]:
     return base.strip()
 
 
+def default_staged(cwd: Path, staged: bool = False, base: Optional[str] = None, range_scope: bool = False) -> bool:
+    """The scope a command uses when the caller named none: ``gates.json`` decides.
+
+    An explicit scope always wins: ``--staged``, ``--base``, ``--range``, ``VERIFYSTACK_BASE``
+    or ``gates.json verdict.base`` (each a range request). Otherwise
+    ``verdict.enforce_at: "commit"`` (the no-remote setup) selects the staged scope, and
+    anything else the range scope. An unreadable or invalid ``gates.json`` is an error,
+    never a guessed scope.
+    """
+    if staged or base is not None or range_scope or os.environ.get(BASE_ENV):
+        return staged
+    toplevel = repo_toplevel(cwd)
+    verdict = _gates_verdict(toplevel)
+    if not verdict:
+        return False
+    if _gates_base(toplevel) is not None:
+        return False
+    enforce_at = verdict.get("enforce_at", "push")
+    if enforce_at not in ("push", "commit"):
+        raise PatchIdError(f"{GATES_RELPATH.as_posix()}: 'verdict.enforce_at' must be 'push' or 'commit'")
+    return enforce_at == "commit"
+
+
 BASE_REMEDIES = (
     "Remedies, any one: (1) pass --base <ref>; (2) export VERIFYSTACK_BASE=<ref>; "
     "(3) set \"verdict\": {\"base\": \"<ref>\"} in .verifystack/gates.json; "
-    "(4) in a repo with no remote, use the staged scope: stage the change and pass --staged "
-    "(with \"verdict\": {\"enforce_at\": \"commit\"} in .verifystack/gates.json)"
+    "(4) in a repo with no remote, use the staged scope: set \"verdict\": {\"enforce_at\": \"commit\"} "
+    "in .verifystack/gates.json (vs then defaults to --staged), stage the change and verify before committing"
 )
 
 

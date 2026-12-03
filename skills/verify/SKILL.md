@@ -14,8 +14,11 @@ description: Use before shipping any change. Runs the Layer 1 gate, has an indep
 - Findings: `verifier`, in a fresh context that is not the author's, read-only where the tool allows it
 
 ## Steps
-1. **Layer 1.** After the final edit, commit (or stage, for the `--staged` scope) and run
-   `vs gate --full`. It needs a clean tree and writes `.verifystack/run/<patch-id>/layer1.json`.
+1. **Layer 1.** After the final edit, run `vs gate --full`. Pass no scope flag: the scope
+   comes from `.verifystack/gates.json`. With `verdict.enforce_at: "commit"` (no remote) the
+   commands default to the staged scope, so stage the change and verify before you commit;
+   otherwise (`"push"`, the default) commit first and they use the range against the resolved
+   base. It needs a clean tree and writes `.verifystack/run/<patch-id>/layer1.json`.
    Fix any FAIL first ([no-test-weakening.md](../../principles/no-test-weakening.md)).
 2. **Brief.** `vs review --prepare [--threat-model FILE]` writes `.verifystack/run/<patch-id>/brief.md`:
    base, head, scope, the `vs diff` command, evidence paths, the required tier. It holds no

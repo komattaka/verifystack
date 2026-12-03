@@ -31,6 +31,8 @@ def _add_scope(parser: argparse.ArgumentParser) -> None:
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--base", default=None, help="base ref (range scope; default resolution in design §3.2)")
     scope.add_argument("--staged", action="store_true", help="index vs HEAD (empty tree on an unborn branch)")
+    scope.add_argument("--range", dest="range_scope", action="store_true",
+                       help="range scope with the default base resolution, even when enforce_at is commit")
 
 
 def _add_author(parser: argparse.ArgumentParser, required: bool) -> None:
@@ -92,6 +94,7 @@ def _build_parser() -> argparse.ArgumentParser:
     chk_scope = p_chk.add_mutually_exclusive_group()
     chk_scope.add_argument("--base", default=None)
     chk_scope.add_argument("--staged", action="store_true")
+    chk_scope.add_argument("--range", dest="range_scope", action="store_true")
     p_chk.add_argument("--ref", default=None, metavar="SHA", help="check this commit instead of HEAD (range scope)")
 
     p_hooks = sub.add_parser("hooks", help="opt-in git hooks: install|uninstall|status")
@@ -130,8 +133,31 @@ def _fail(exc: patchid.PatchIdError, as_json: bool) -> int:
     return exc.exit_code
 
 
+SCOPED_COMMANDS = ("patch-id", "diff", "gate", "review", "verdict")  # status resolves its own (never fails)
+
+
+def _default_scope(args: argparse.Namespace) -> None:
+    """No scope given: gates.json decides (``enforce_at: commit`` -> --staged). Fails closed."""
+    if args.command not in SCOPED_COMMANDS or not hasattr(args, "staged"):
+        return
+    if getattr(args, "ref", None) or (args.command == "gate" and args.tier == "fast"):
+        return  # --ref is a range check; the fast gate always reads the index
+    staged = patchid.default_staged(Path.cwd(), args.staged, args.base, getattr(args, "range_scope", False))
+    if staged and not args.staged:
+        args.staged = True
+        if args.command not in ("diff", "patch-id"):
+            sys.stderr.write(
+                f"vs {args.command}: scope staged (gates.json verdict.enforce_at is commit; "
+                "--range or --base <ref> for a range)\n"
+            )
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     args = _build_parser().parse_args(argv)
+    try:
+        _default_scope(args)
+    except patchid.PatchIdError as exc:
+        return _fail(exc, bool(getattr(args, "json", False)))
     if args.command == "gate":
         from verifystack import gates
 
@@ -156,7 +182,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.command == "status":
         from verifystack import status
 
-        return status.run(Path.cwd(), short=args.short, as_json=args.json, staged=args.staged, base=args.base)
+        return status.run(Path.cwd(), short=args.short, as_json=args.json, staged=args.staged, base=args.base,
+                          range_scope=args.range_scope)
     if args.command in ("hooks", "hook", "ci"):
         from verifystack import hooks
 

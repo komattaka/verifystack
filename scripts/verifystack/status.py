@@ -46,7 +46,7 @@ def _add_ladder(state: Dict[str, Any], root: Path) -> None:
     )
 
 
-def derive(cwd: Path, staged: bool = False, base: Optional[str] = None) -> Dict[str, Any]:
+def derive(cwd: Path, staged: bool = False, base: Optional[str] = None, range_scope: bool = False) -> Dict[str, Any]:
     state: Dict[str, Any] = {
         "state": "unknown", "patch_id": None, "scope": None, "verdict": None,
         "attested_by": None, "round": None, "failed_rounds": None, "repeated_root_causes": [],
@@ -54,12 +54,7 @@ def derive(cwd: Path, staged: bool = False, base: Optional[str] = None) -> Dict[
     }
     try:
         root = patchid.repo_toplevel(cwd)
-        if not staged and base is None:
-            try:
-                if verdict.load_config(root).enforce_at == "commit":
-                    staged = True
-            except verdict.ConfigError:
-                pass
+        staged = patchid.default_staged(root, staged, base, range_scope)
         binding, _ = patchid.compute(root, staged=staged, base=base)
     except patchid.PatchIdError as exc:
         state["problems"] = [exc.message] + ([exc.hint] if exc.hint else [])
@@ -116,9 +111,12 @@ def short_line(state: Dict[str, Any]) -> str:
     return f"verifystack: {label.get(word, word)} for patch-id {pid}{extra}; next: {first}"
 
 
-def run(cwd: Path, short: bool = False, as_json: bool = False, staged: bool = False, base: Optional[str] = None) -> int:
+def run(
+    cwd: Path, short: bool = False, as_json: bool = False, staged: bool = False, base: Optional[str] = None,
+    range_scope: bool = False,
+) -> int:
     try:
-        state = derive(cwd, staged=staged, base=base)
+        state = derive(cwd, staged=staged, base=base, range_scope=range_scope)
     except Exception as exc:  # noqa: BLE001 - a reminder never crashes the caller's hook
         state = {"state": "unknown", "patch_id": None, "scope": None, "verdict": None, "attested_by": None,
                  "round": None, "failed_rounds": None, "repeated_root_causes": [], "ladder": None,

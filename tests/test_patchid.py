@@ -322,10 +322,21 @@ class BaseResolutionTests(GitRepoCase):
         for remedy in (b"--base <ref>", b"VERIFYSTACK_BASE=<ref>", b'"verdict": {"base": "<ref>"}', b"--staged",
                        b'"enforce_at": "commit"'):
             self.assertIn(remedy, proc.stderr)
-        # enforce_at commit never picks a base either; the staged scope needs none
+        # enforce_at commit never picks a base: with no scope flag it selects the staged scope (D10)
         self.write(".verifystack/gates.json", b'{"verdict": {"enforce_at": "commit"}}\n')
-        self.assertEqual(self.vs("patch-id").returncode, 3)
+        proc = self.vs("patch-id", "--json")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(proc.stdout)["scope"], "staged")
         self.assertEqual(self.vs("patch-id", "--staged").returncode, 0)
+        self.assertEqual(self.vs("patch-id", "--range").returncode, 3)  # an explicit range still needs a base
+        env = dict(self.env, VERIFYSTACK_BASE="no-such-ref")  # an explicit base wins over enforce_at
+        proc = subprocess.run([sys.executable, str(VS), "patch-id"], cwd=str(self.repo), env=env,
+                              capture_output=True, check=False)
+        self.assertEqual(proc.returncode, 3)
+        self.write(".verifystack/gates.json", b'{"verdict": {"enforce_at": "commit", "base": "main"}}\n')
+        self.assertEqual(json.loads(self.vs("patch-id", "--json").stdout)["scope"], "range")
+        self.write(".verifystack/gates.json", b'{"verdict": {"enforce_at": 1}}\n')
+        self.assertEqual(self.vs("patch-id").returncode, 3)
 
     def test_explicit_bad_base_is_exit_3_and_never_falls_through(self) -> None:
         self.seed()

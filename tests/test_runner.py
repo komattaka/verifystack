@@ -80,6 +80,16 @@ if mode == "agy-ok":
     out = json.dumps({"status": "SUCCESS", "response": out, "structured_output": doc})
 if mode == "claude-ok":
     out = json.dumps({"type": "result", "subtype": "success", "is_error": False, "structured_output": doc})
+if mode == "claude-recovered":  # a probe was denied, the run still finished with a full document
+    out = json.dumps({"type": "result", "subtype": "success", "is_error": False, "structured_output": doc,
+                      "permission_denials": [{"tool_name": "Bash", "tool_input": {"command": "python3 - <<EOF"}}]})
+if mode == "claude-recovered-partial":  # recovered, but the document misses a category
+    doc["coverage"]["categories_checked"] = doc["coverage"]["categories_checked"][:-1]
+    out = json.dumps({"type": "result", "subtype": "success", "is_error": False, "structured_output": doc,
+                      "permission_denials": [{"tool_name": "Bash"}, {"tool_name": "Bash"}]})
+if mode == "claude-denied-noresult":  # the denial ended the run: no structured output
+    out = json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "stopped",
+                      "permission_denials": [{"tool_name": "Bash"}]})
 if mode == "claude-refused":
     out = json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "I cannot"})
 if mode == "codex":
@@ -117,7 +127,8 @@ class RunnerRepoCase(RepoCase):
         self.commit("ignore vs outputs")
 
     def configure(self, mode: str, extract: str = "raw", extra_argv: Optional[List[str]] = None,
-                  stdin: str = "brief", tiers: bool = True, timeout: int = 600, commit: bool = True) -> None:
+                  stdin: str = "brief", tiers: bool = True, timeout: int = 600, commit: bool = True,
+                  enforce_at: Optional[str] = None) -> None:
         cfg: Dict[str, Any] = {
             "tool": "fake",
             "argv": ["python", str(self.fake), mode] + (extra_argv or []) + ["--model={model}"],
@@ -130,7 +141,9 @@ class RunnerRepoCase(RepoCase):
             cfg["tiers"] = {t: {"model": f"fake-{t}", "effort": "low"} for t in ("light", "standard", "high")}
         else:
             cfg["argv"] = cfg["argv"][:-1]
-        gates = {"quality_gate_commands": [], "verdict": {"runner": cfg}}
+        gates: Dict[str, Any] = {"quality_gate_commands": [], "verdict": {"runner": cfg}}
+        if enforce_at:
+            gates["verdict"]["enforce_at"] = enforce_at
         self.write(".verifystack/gates.json", (json.dumps(gates, indent=2) + "\n").encode("utf-8"))
         if commit:
             self.commit("configure runner")
@@ -186,6 +199,41 @@ class RunnerAcceptanceTests(RunnerRepoCase):
         self.assertEqual(doc["verdict"], "INCONCLUSIVE")
         self.assertTrue(any("verifier runner denied" in r for r in doc["verdict_reasons"]), doc["verdict_reasons"])
         self.assertEqual(self.check().returncode, 2)
+
+    def test_recovered_denial_with_a_complete_document_is_not_inconclusive(self) -> None:
+        # D9: a denied probe the verifier recovered from does not void a complete review
+        self.configure("claude-recovered", extract="claude-json")
+        self.gate()
+        proc = self.runner()
+        self.assertEqual(proc.returncode, 0, self.out_text(proc))
+        doc = self.verdict_doc()
+        self.assertEqual(doc["verdict"], "PASS", doc["verdict_reasons"])
+        self.assertEqual(doc["runner"]["outcome"], "recovered")
+        self.assertEqual(doc["runner"]["denials"], 1)
+        self.assertEqual(doc["verifier"]["attested_by"], "vs")
+        self.assertTrue(any("recovered from 1 denied" in w for w in doc["warnings"]), doc["warnings"])
+        self.assertEqual(self.check().returncode, 0)
+
+    def test_recovered_denial_with_an_incomplete_document_stays_inconclusive(self) -> None:
+        self.configure("claude-recovered-partial", extract="claude-json")
+        self.gate()
+        proc = self.runner()
+        self.assertEqual(proc.returncode, 2, self.out_text(proc))
+        doc = self.verdict_doc()
+        self.assertEqual(doc["runner"]["outcome"], "recovered")
+        self.assertEqual(doc["runner"]["denials"], 2)
+        self.assertTrue(any("categories not checked" in r for r in doc["verdict_reasons"]), doc["verdict_reasons"])
+        self.assertEqual(self.check().returncode, 2)
+
+    def test_denial_that_ended_the_run_stays_inconclusive(self) -> None:
+        self.configure("claude-denied-noresult", extract="claude-json")
+        self.gate()
+        proc = self.runner()
+        self.assertEqual(proc.returncode, 2, self.out_text(proc))
+        doc = self.verdict_doc()
+        self.assertEqual(doc["runner"]["outcome"], "denied")
+        self.assertNotIn("denials", doc["runner"])
+        self.assertTrue(any("verifier runner denied" in r for r in doc["verdict_reasons"]), doc["verdict_reasons"])
 
     def test_runner_writing_files_leaves_the_author_tree_byte_identical(self) -> None:
         self.configure("write")
@@ -271,6 +319,47 @@ class RunnerAcceptanceTests(RunnerRepoCase):
         self.assertEqual(doc["scope"], "staged")
         self.assertEqual(doc["verdict"], "PASS", doc["verdict_reasons"])
         self.assertEqual(self.check("--staged").returncode, 0)
+
+    def test_enforce_at_commit_defaults_every_command_to_the_staged_scope(self) -> None:
+        # D10: no scope flag, gates.json enforce_at commit -> staged (no remote, no base ref)
+        self.configure("ok", enforce_at="commit")
+        self.write("src/rate.py", b"def rate(x):\n    return round(x, 4)\n")
+        self.git("add", "src/rate.py")
+        staged_id = self.patch_id("--staged")
+        proc = self.vs("patch-id", "--json")
+        self.assertEqual(proc.returncode, 0, self.out_text(proc))
+        self.assertEqual(json.loads(proc.stdout)["patch_id"], staged_id)
+        proc = self.vs("gate", "--full")
+        self.assertEqual(proc.returncode, 0, self.out_text(proc))
+        self.assertIn("scope staged", self.out_text(proc))
+        proc = self.vs("review", "--runner", "--author-tool", "author", "--author-model", "m", "--author-tier", "standard")
+        self.assertEqual(proc.returncode, 0, self.out_text(proc))
+        doc = self.verdict_doc(staged_id)
+        self.assertEqual(doc["scope"], "staged")
+        self.assertEqual(doc["verdict"], "PASS", doc["verdict_reasons"])
+        self.assertEqual(self.vs("verdict", "check").returncode, 0)
+        self.assertEqual(json.loads(self.vs("status", "--json").stdout)["scope"], "staged")
+        # an explicit range request still wins, and fails closed with no base ref
+        self.assertEqual(self.vs("patch-id", "--range").returncode, 3)
+        self.assertEqual(self.vs("gate", "--full", "--range").returncode, 3)
+        proc = self.vs("patch-id", "--json", "--base", "main")
+        self.assertEqual(json.loads(proc.stdout)["scope"], "range")
+
+    def test_enforce_at_push_keeps_the_range_scope(self) -> None:
+        self.configure("ok")  # enforce_at defaults to push
+        self.write("src/rate.py", b"def rate(x):\n    return round(x, 4)\n")
+        self.git("add", "src/rate.py")
+        proc = self.vs("gate", "--full")
+        self.assertEqual(proc.returncode, 3, self.out_text(proc))  # no base ref: never a guessed scope
+        self.assertIn("no base ref", self.out_text(proc))
+
+    def test_invalid_enforce_at_is_a_config_error(self) -> None:
+        self.configure("ok", enforce_at="later")
+        for args in (("patch-id",), ("gate", "--full"), ("verdict", "check")):
+            with self.subTest(args):
+                proc = self.vs(*args)
+                self.assertEqual(proc.returncode, 3, self.out_text(proc))
+                self.assertIn("enforce_at", self.out_text(proc))
 
     def test_tier_below_required_is_inconclusive(self) -> None:
         self.configure("ok")
@@ -403,9 +492,25 @@ class AdapterPermissionTests(unittest.TestCase):
                      "Bash(python3 .verifystack/scripts/vs.py gate *)", "Bash(python3 *)"):
             self.assertIn(rule, allowed)
         self.assertNotIn("Bash", allowed)  # never an unrestricted shell
-        self.assertFalse([r for r in allowed if r.startswith(("Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch"))])
-        self.assertEqual(argv[argv.index("--tools") + 1], "Read,Grep,Glob,Bash")
+        # writes: only probe files inside the disposable worktree (Write is checked against Edit rules)
+        writes = [r for r in allowed if r.startswith(("Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch"))]
+        self.assertEqual(writes, ["Edit(/.verifystack-probe/**)"])
+        self.assertEqual(argv[argv.index("--tools") + 1], "Read,Grep,Glob,Bash,Write")
         self.assertEqual(argv[argv.index("--permission-mode") + 1], "dontAsk")
+
+    def test_brief_recommends_only_probe_forms_the_allowlist_permits(self) -> None:
+        brief = (KIT_ROOT / "templates" / "verifier-brief.md").read_text("utf-8")
+        self.assertIn(".verifystack-probe/", brief)
+        self.assertIn("no heredoc", brief)
+        self.assertNotIn("python3 - <<", brief)
+        for path in sorted((KIT_ROOT / "adapters").glob("*/agents/verifystack-verifier.*")):
+            text = path.read_text("utf-8")
+            with self.subTest(path.name):
+                self.assertNotIn("a heredoc)", text)  # no longer recommended
+                self.assertIn("no heredoc", text)
+        argv = self._argv("claude-code")
+        allowed = argv[argv.index("--allowedTools") + 1].split(",")
+        self.assertIn("Bash(python3 *)", allowed)  # `python3 .verifystack-probe/probe_1.py` and `python3 -c`
 
     def test_codex_writes_only_in_the_worktree(self) -> None:
         argv = self._argv("codex")
@@ -433,7 +538,12 @@ class ExtractorTests(unittest.TestCase):
             ("claude-json", 0, claude_ok, "ok"),
             ("claude-json", 0, dict(claude_ok, is_error=True), "error"),
             ("claude-json", 0, dict(claude_ok, subtype="error_max_turns"), "error"),
-            ("claude-json", 0, dict(claude_ok, permission_denials=[{"tool_name": "Write"}]), "denied"),
+            ("claude-json", 0, dict(claude_ok, permission_denials=[{"tool_name": "Write"}]), "recovered"),
+            ("claude-json", 0, dict(claude_ok, permission_denials=[]), "ok"),
+            ("claude-json", 0, dict(claude_ok, permission_denials="yes"), "denied"),
+            ("claude-json", 0, {"type": "result", "subtype": "success", "is_error": False,
+                                "permission_denials": [{"tool_name": "Bash"}]}, "denied"),
+            ("claude-json", 0, dict(claude_ok, is_error=True, permission_denials=[{"tool_name": "Bash"}]), "error"),
             ("claude-json", 0, {"type": "result", "subtype": "success", "is_error": False}, "refused"),
             ("claude-json", 0, dict(claude_ok, type="assistant"), "unparseable"),
             ("claude-json", 2, claude_ok, "error"),
@@ -456,7 +566,17 @@ class ExtractorTests(unittest.TestCase):
     def test_agy_soft_denial_on_stderr(self) -> None:
         ext = self._x("agy-json", 0, {"status": "SUCCESS", "structured_output": self.DOC},
                       stderr=b"notice: run_command was denied (needs approval)")
+        self.assertEqual(ext.outcome, "recovered")  # SUCCESS with a result (D9)
+        self.assertIsNotNone(ext.findings_raw)
+        ext = self._x("agy-json", 0, {"status": "SUCCESS"}, stderr=b"notice: run_command was denied")
         self.assertEqual(ext.outcome, "denied")
+
+    def test_recovered_carries_the_document_and_the_count(self) -> None:
+        env = {"type": "result", "subtype": "success", "is_error": False, "structured_output": self.DOC,
+               "permission_denials": [{"tool_name": "Bash"}, {"tool_name": "Bash"}, {"tool_name": "Write"}]}
+        ext = self._x("claude-json", 0, env)
+        self.assertEqual((ext.outcome, ext.denials), ("recovered", 3))
+        self.assertEqual(json.loads(ext.findings_raw), self.DOC)
 
     def test_codex_last_message(self) -> None:
         self.assertEqual(self._x("codex-last-message", 0, b"", last=json.dumps(self.DOC).encode()).outcome, "ok")

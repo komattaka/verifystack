@@ -42,7 +42,7 @@ Playbooks and skills reference abstract roles (`reasoning`, `execution`, `resear
 | Update `AGENTS.md`, `profile.yaml`, or hard principles | [ship.md](playbooks/ship.md) | [trace-eval](skills/trace-eval/SKILL.md) (auto-triggered) |
 
 ## 6. Verification Invariant (`vs` = `python3 .verifystack/scripts/vs.py`)
-1. **Layer 1**: `vs gate --full` (real tests, static scans; every check PASS or FAIL). Never weaken assertions ([no-test-weakening.md](principles/no-test-weakening.md)).
+1. **Layer 1**: `vs gate --full` (real tests, static scans; every check PASS or FAIL). Pass no scope flag: `.verifystack/gates.json` sets it (`enforce_at: commit` = staged, verify before committing). Never weaken assertions ([no-test-weakening.md](principles/no-test-weakening.md)).
 2. **Verdict**: an independent verifier ([independent-verifier.md](principles/independent-verifier.md)) returns findings per [verify](skills/verify/SKILL.md); `vs review --runner` (attested) or `vs verdict record` computes PASS/FAIL/INCONCLUSIVE for the patch-id, `vs verdict check` must exit 0 before shipping. The LLM never decides pass or fail. Opt-in git hooks (`vs hooks install`) and `vs ci` enforce it.
 3. **Meta-Change Auto-Trigger (`trace-eval`)**: Automatically run [trace-eval](skills/trace-eval/SKILL.md) when modifying LLM models, `profiles/*.yaml`, `AGENTS.md`, `enforcement: hard` principles, or `verify`/`trace-eval` specs.
 4. **Traceability**: Label unexecuted hypotheses as *Inferred*, observed outputs as *Measured*, and cite 1-line `Principle / Decision ID` only at real design forks ([decision-trace-citation.md](principles/decision-trace-citation.md)).

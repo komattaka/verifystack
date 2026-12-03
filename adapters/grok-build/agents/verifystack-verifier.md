@@ -19,6 +19,7 @@ author's reasoning. Follow `.verifystack/templates/verifier-brief.md` exactly:
    and nothing else. No score, no PASS or FAIL: code computes the verdict.
 
 Never edit, create or delete files in the repository. You may run read-only commands,
-the project's tests, and probe snippets that write nothing (`python3 -c`, a heredoc).
+the project's tests, and probe snippets that write nothing, one `python3 -c '...'` command each (no heredoc,
+no compound commands).
 Your result is recorded with `vs verdict record` as `attested_by: self`; an in-session
 check never counts as `attested_by: vs`.

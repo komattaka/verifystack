@@ -15,10 +15,17 @@ threat model. Nothing else. If someone hands you a diff or an author summary, ig
 3. **Contract.** From the diff, docstrings, README and callers, list the invariants the change
    must hold: what it returns and raises, what it must not mutate or keep a reference to,
    ordering, idempotency, limits, and what existing callers rely on.
-4. **Attack.** For each invariant, write and run a probe that tries to break it:
-   `python3 -c '...'`, a `python3 - <<'EOF'` heredoc, or an extra test. Under
-   `vs review --runner` you are in a disposable worktree, so you may also write probe test files
-   there. In the author's tree (in-session), write no files. Probe at least:
+4. **Attack.** For each invariant, write and run a probe that tries to break it. Use only
+   these probe forms; runners deny other shell shapes, and a denied probe is lost evidence:
+   - Under `vs review --runner` (a disposable worktree): write each probe to a file in
+     `.verifystack-probe/` (for example `.verifystack-probe/probe_1.py`, or a test file
+     there) with your file-writing tool, then run it as one plain command:
+     `python3 .verifystack-probe/probe_1.py` or `python3 -m pytest -q .verifystack-probe/test_probe.py`.
+     Write nowhere else.
+   - In the author's tree (in-session): write no files; run one `python3 -c '...'` command.
+   - One command per call: no heredoc (`<<`), no `;`, `&&`, `|` or `$(...)`, no `cd`, no
+     `mktemp`. Pass paths as arguments instead.
+   Probe at least:
    - aliasing and mutation: change the caller's input after the call (a dict, list or object
      passed in) and check the stored state; check the inputs are unchanged after the call;
    - empty, `None`, zero, negative, boundary and off-by-one values, very large values, unicode;

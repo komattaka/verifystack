@@ -26,8 +26,12 @@ canonical file is never changed, and the output is always validated against it b
 own validator.
 
 Every way the run can go wrong ends INCONCLUSIVE, never PASS: a non-zero or unknown exit,
-a timeout, a refusal, a denied action, output no extractor can parse, or any change to
-the author tree during the run. Honest limit (R3): the core cannot stop a non-sandboxed
+a timeout, a refusal, a run stopped by a denied action, output no extractor can parse, or
+any change to the author tree during the run. A denied tool call the verifier recovered
+from (the run finished with success and a structured findings document) is recorded as
+outcome ``recovered`` with its count; it does not void the run by itself, because the
+verdict rules still require that document to be schema-valid, bound to the patch-id and
+complete (every diff path, all five categories). Design §9 D9. Honest limit (R3): the core cannot stop a non-sandboxed
 verifier from writing outside the worktree or using the network; it detects writes to
 the author tree and fails closed.
 """
@@ -214,8 +218,9 @@ def runner_schema(schema: Any, where: str = "#") -> Any:
 class Extraction:
     findings_raw: Optional[bytes]
     status: Optional[str]
-    outcome: str  # ok | refused | denied | error | unparseable
+    outcome: str  # ok | recovered | refused | denied | error | unparseable
     detail: str = ""
+    denials: int = 0
 
 
 def _json_object(raw: bytes) -> Optional[Dict[str, Any]]:
@@ -242,12 +247,14 @@ def extract(kind: str, exit_code: Optional[int], stdout: bytes, stderr: bytes, l
 
     - ``raw``: stdout is exactly one findings JSON object.
     - ``claude-json``: ``claude -p --output-format json --json-schema``: an object with
-      ``type: result``, ``subtype: success``, ``is_error: false``, no
-      ``permission_denials``, and a ``structured_output`` object (absent = refused).
+      ``type: result``, ``subtype: success``, ``is_error: false`` and a ``structured_output``
+      object (absent = refused). Non-empty ``permission_denials`` with all of that present
+      is ``recovered`` (D9); ``permission_denials`` that is not a list is ``denied``.
     - ``codex-last-message``: the ``--output-last-message`` file is one JSON object.
     - ``agy-json``: ``agy -p --output-format json --json-schema``: ``status`` must be
       ``SUCCESS`` (it exits 0 on a denied action, so the status and a stderr denial
-      notice are checked) and ``structured_output`` an object.
+      notice are checked) and ``structured_output`` an object. A stderr denial notice on a
+      ``SUCCESS`` run with a structured object is ``recovered`` (D9).
     - ``grok-json``: the output contract is undocumented, so only a top-level object that
       is itself a findings document (``schema: verifystack/findings@1``) is accepted.
     """
@@ -275,11 +282,16 @@ def extract(kind: str, exit_code: Optional[int], stdout: bytes, stderr: bytes, l
         if env.get("is_error") is not False or status != "success":
             return Extraction(None, status, "error", f"is_error={env.get('is_error')!r} subtype={status!r}")
         denials = env.get("permission_denials")
-        if denials:  # an action the verifier needed was denied: the review may be incomplete
-            return Extraction(None, "permission_denials", "denied", f"{len(denials)} permission denial(s)")
+        if denials is not None and not isinstance(denials, list):
+            return Extraction(None, "permission_denials", "denied", "permission_denials is not a list")
         structured = env.get("structured_output")
         if not isinstance(structured, dict):
+            if denials:  # a denial ended the run without a result: the review is incomplete
+                return Extraction(None, "permission_denials", "denied", f"{len(denials)} permission denial(s), no result")
             return Extraction(None, status, "refused", "no structured_output (the run declined or failed the schema)")
+        if denials:  # the run finished anyway; completeness is judged by the verdict rules (D9)
+            return Extraction(_dump(structured), status, "recovered",
+                              f"{len(denials)} denied tool call(s) recovered from", len(denials))
         return Extraction(_dump(structured), status, "ok")
     if kind == "agy-json":
         env = _json_object(stdout)
@@ -291,11 +303,14 @@ def extract(kind: str, exit_code: Optional[int], stdout: bytes, stderr: bytes, l
             if "deni" in low or low in ("waiting",):
                 return Extraction(None, status, "denied", f"status {status!r}")
             return Extraction(None, status, "error", f"status {status!r} (only SUCCESS is accepted)")
-        if b"denied" in stderr.lower():  # soft-denied actions exit 0 and print a notice on stderr
-            return Extraction(None, status, "denied", "stderr reports a denied action")
+        soft_denied = b"denied" in stderr.lower()  # soft-denied actions exit 0 and print a notice on stderr
         structured = env.get("structured_output")
         if not isinstance(structured, dict):
+            if soft_denied:
+                return Extraction(None, status, "denied", "stderr reports a denied action, no result")
             return Extraction(None, status, "refused", "no structured_output object")
+        if soft_denied:  # SUCCESS with a result: recovered (D9); the count is unknown, at least one
+            return Extraction(_dump(structured), status, "recovered", "stderr reports a denied action", 1)
         return Extraction(_dump(structured), status, "ok")
     if kind == "grok-json":
         obj = _json_object(stdout)
@@ -453,7 +468,9 @@ def _brief_text(
     text += "\n---\n\n" + procedure.strip() + "\n"
     text += (
         "\nYou run in a disposable worktree launched by `vs review --runner`: run the project's tests and"
-        " your probes here (nothing reaches the author's tree). Never edit the changed files.\n"
+        " your probes here (nothing reaches the author's tree). Write probe files only under"
+        " `.verifystack-probe/` and run each with one plain command (step 4); run `vs gate` before you"
+        " write any, since they make the tree dirty. Never edit the changed files.\n"
     )
     return text, review.brief_meta(binding, tier, reasons, evidence, tm_sha)
 
@@ -583,6 +600,8 @@ def run(
         "extract": rcfg.extract,
         "stdout_sha256": _sha(result.stdout),
     }
+    if ext.outcome == "recovered":
+        record["denials"] = ext.denials
     try:
         doc, outcome = verdict.build_document(
             root, binding, cfg, fdoc, author, vschema, runner=record, attested_by="vs", isolation=rcfg.isolation
@@ -596,6 +615,8 @@ def run(
         return verdict._config_exit(exc, "review --runner")
     if ext.outcome != "ok":
         print(f"vs review --runner: runner {ext.outcome}: {ext.detail}")
+        if ext.outcome == "recovered":
+            print("  the verdict below still requires complete, schema-valid findings (D9)")
     verdict._print_outcome(f"patch-id {binding.patch_id}, attested_by vs", outcome)
     print(f"  written: {out.relative_to(root).as_posix()}")
     return {"PASS": verdict.EXIT_PASS, "FAIL": verdict.EXIT_FAIL}.get(outcome.verdict, verdict.EXIT_INCONCLUSIVE)
