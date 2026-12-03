@@ -372,6 +372,43 @@ class VerifyStackTests(unittest.TestCase):
             self.assertEqual(gates_file.read_text(encoding="utf-8"), custom_gates)
             self.assertIn(".verifystack/gates.json", second["install_plan"]["preserved"])
 
+    def test_init_project_without_a_remote_enforces_at_commit(self) -> None:
+        from verifystack import verdict
+
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "local_only"
+            repo.mkdir()
+            (repo / "go.mod").write_text("module example.com/x\n", encoding="utf-8")
+            subprocess.run(["git", "init", "-q", str(repo)], check=True, env=env)
+            res = init_project(KIT_ROOT, repo, profile="generic", write_gates=True, dry_run=False)
+            self.assertIs(res["detected"]["git_remote"], False)
+            gates = json.loads((repo / ".verifystack" / "gates.json").read_text(encoding="utf-8"))
+            self.assertEqual(gates["verdict"], {"enforce_at": "commit"})
+            self.assertNotIn("base", gates["verdict"])  # never a guessed base
+            self.assertEqual(verdict.load_config(repo).enforce_at, "commit")
+            self.assertIn('"enforce_at": "commit"', res["brief_markdown"])
+            self.assertTrue(any("No git remote" in n for n in res["detected"]["notes"]))
+
+            other = Path(tmp) / "with_remote"
+            other.mkdir()
+            (other / "go.mod").write_text("module example.com/y\n", encoding="utf-8")
+            subprocess.run(["git", "init", "-q", str(other)], check=True, env=env)
+            subprocess.run(["git", "-C", str(other), "remote", "add", "origin", str(repo)], check=True, env=env)
+            res = init_project(KIT_ROOT, other, profile="generic", write_gates=True, dry_run=False)
+            self.assertIs(res["detected"]["git_remote"], True)
+            gates = json.loads((other / ".verifystack" / "gates.json").read_text(encoding="utf-8"))
+            self.assertNotIn("verdict", gates)
+
+    def test_verifier_brief_has_the_adversarial_procedure(self) -> None:
+        text = (KIT_ROOT / "templates" / "verifier-brief.md").read_text(encoding="utf-8")
+        for phrase in ("**Contract.**", "**Attack.**", "aliasing and mutation", "idempotency",
+                       "`None`", "only with a reproduction you ran", "`repro`"):
+            self.assertIn(phrase, text)
+        skill = (KIT_ROOT / "skills" / "verify" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("runs probes that try to", skill)
+        self.assertLess(len(text.split()), 650)  # token discipline: the brief ships in every runner prompt
+
     def test_init_project_unknown_domain_full_vs_light_tier(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "legal_nda_guard"

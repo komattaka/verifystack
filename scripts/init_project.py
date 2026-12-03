@@ -14,7 +14,9 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -275,6 +277,42 @@ def _extract_profile_replay_execution(kit_root: Path, profile: str) -> dict[str,
     return replay
 
 
+def detect_git_remote(target_repo: Path) -> bool | None:
+    """True when the repository has a git remote, False when it has none, None when unknown."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    try:
+        top = subprocess.run(
+            ["git", "-C", str(target_repo), "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, env=env, check=False,
+        )
+        if top.returncode != 0 or not top.stdout.strip() or not os.path.samefile(top.stdout.strip(), target_repo):
+            return None  # not the root of a git repository
+        proc = subprocess.run(
+            ["git", "-C", str(target_repo), "remote"], capture_output=True, text=True, env=env, check=False,
+        )
+    except OSError:
+        return None
+    if proc.returncode != 0:
+        return None
+    return bool(proc.stdout.strip())
+
+
+def starter_gates(detected: dict[str, Any]) -> dict[str, Any]:
+    """Starter `.verifystack/gates.json`. A repo with no remote has no base ref to diff
+    against, so verdicts bind to the staged scope at commit time (never a guessed base)."""
+    gates: dict[str, Any] = {"quality_gate_commands": detected["candidate_commands"]}
+    if detected.get("git_remote") is False:
+        gates["verdict"] = {"enforce_at": "commit"}
+    return gates
+
+
+NO_REMOTE_NOTE = (
+    "No git remote: there is no base ref, so the starter gates.json sets verdict.enforce_at to "
+    "\"commit\" (stage the change, then use --staged). After adding a remote, switch back to "
+    "\"push\" or set verdict.base."
+)
+
+
 def detect_repository_profile(target_repo: Path) -> dict[str, Any]:
     """Inspect a repository read-only to gather factual stacks, structure, hub files, and Layer 1 checks."""
     target_repo = target_repo.resolve()
@@ -332,6 +370,10 @@ def detect_repository_profile(target_repo: Path) -> dict[str, Any]:
         if (target_repo / rel).exists()
     ]
 
+    git_remote = detect_git_remote(target_repo)
+    if git_remote is False:
+        notes.append(NO_REMOTE_NOTE)
+
     top_level_dirs = _collect_top_level_dirs(target_repo)
     readme_title, readme_headings, readme_excerpt = _extract_readme_signals(target_repo)
 
@@ -347,6 +389,7 @@ def detect_repository_profile(target_repo: Path) -> dict[str, Any]:
         "ci_workflows": ci_workflows,
         "existing_governance": existing_governance,
         "notes": notes,
+        "git_remote": git_remote,
     }
 
 
@@ -370,7 +413,7 @@ def render_onboarding_brief(
     hubs_md = "\n".join(f"- `{h}`" for h in detected["hub_files"]) or "- *(None auto-detected)*"
     gov_md = "\n".join(f"- `{g}`" for g in detected["existing_governance"]) or "- *(None yet — create `AGENTS.md` and seed `D-001`)*"
     notes_md = "\n".join(f"- {n}" for n in detected["notes"]) if detected["notes"] else "- None"
-    gates_json_preview = json.dumps({"quality_gate_commands": detected["candidate_commands"]}, indent=2)
+    gates_json_preview = json.dumps(starter_gates(detected), indent=2)
 
     replay = replay_execution or {}
     replay_mode = replay.get("mode", "tool_agnostic_worktree_loop")
@@ -500,7 +543,7 @@ def init_project(
             if gates_path.exists():
                 install_plan["preserved"].append(gates_path.relative_to(target_repo).as_posix())
             else:
-                gates_payload = json.dumps({"quality_gate_commands": detected["candidate_commands"]}, indent=2) + "\n"
+                gates_payload = json.dumps(starter_gates(detected), indent=2) + "\n"
                 gates_path.write_text(gates_payload, encoding="utf-8")
                 written_files.append(gates_path.relative_to(target_repo).as_posix())
 
@@ -566,6 +609,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  README title:        {det['readme_title'] or '(none)'}")
     print(f"  Candidate commands:  {det['candidate_commands']}")
     print(f"  Preserved existing:  {result['install_plan']['preserved']}")
+    if det.get("git_remote") is False:
+        print(f"  Note: {NO_REMOTE_NOTE}")
     if args.dry_run:
         print("  Next (dry-run): run without --dry-run, then inspect .verifystack/onboarding-brief.md")
     else:

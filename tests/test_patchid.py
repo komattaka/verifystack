@@ -319,6 +319,13 @@ class BaseResolutionTests(GitRepoCase):
         self.assertEqual(json.loads(proc.stdout)["status"], "INCONCLUSIVE")
         self.assertIn(b"INCONCLUSIVE", proc.stderr)
         self.assertEqual(self.vs("diff").returncode, 3)
+        for remedy in (b"--base <ref>", b"VERIFYSTACK_BASE=<ref>", b'"verdict": {"base": "<ref>"}', b"--staged",
+                       b'"enforce_at": "commit"'):
+            self.assertIn(remedy, proc.stderr)
+        # enforce_at commit never picks a base either; the staged scope needs none
+        self.write(".verifystack/gates.json", b'{"verdict": {"enforce_at": "commit"}}\n')
+        self.assertEqual(self.vs("patch-id").returncode, 3)
+        self.assertEqual(self.vs("patch-id", "--staged").returncode, 0)
 
     def test_explicit_bad_base_is_exit_3_and_never_falls_through(self) -> None:
         self.seed()

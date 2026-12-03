@@ -174,6 +174,14 @@ def _gates_base(toplevel: Path) -> Optional[str]:
     return base.strip()
 
 
+BASE_REMEDIES = (
+    "Remedies, any one: (1) pass --base <ref>; (2) export VERIFYSTACK_BASE=<ref>; "
+    "(3) set \"verdict\": {\"base\": \"<ref>\"} in .verifystack/gates.json; "
+    "(4) in a repo with no remote, use the staged scope: stage the change and pass --staged "
+    "(with \"verdict\": {\"enforce_at\": \"commit\"} in .verifystack/gates.json)"
+)
+
+
 def resolve_base_ref(
     cwd: Path,
     head: str = "HEAD",
@@ -201,8 +209,8 @@ def resolve_base_ref(
         sha = _rev(cwd, f"{ref}^{{commit}}")
         if not sha:
             raise PatchIdError(
-                f"base ref {ref!r} from {source} does not resolve to a commit",
-                "fetch it (git fetch) or pass a different --base",
+                f"base ref {ref!r} from {source} does not resolve to a commit; verifystack never guesses a base",
+                f"fetch it (git fetch) or fix {source}. " + BASE_REMEDIES,
             )
         return ref, sha
 
@@ -217,9 +225,9 @@ def resolve_base_ref(
             return (name if rc == 0 and name else ref), sha
 
     raise PatchIdError(
-        "no base ref resolved (tried --base, VERIFYSTACK_BASE, gates.json verdict.base, @{upstream}, origin/HEAD)",
-        "pass --base <ref>, set VERIFYSTACK_BASE or gates.json verdict.base, set an upstream, "
-        "or use --staged for a repo with no remote",
+        "no base ref resolved (tried --base, VERIFYSTACK_BASE, gates.json verdict.base, @{upstream}, origin/HEAD);"
+        " verifystack never guesses a base",
+        BASE_REMEDIES,
     )
 
 
