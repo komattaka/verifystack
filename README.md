@@ -114,7 +114,7 @@ python3 .verifystack/scripts/vs.py ci --base origin/main  # any CI: full gate (+
 |---|---|---|---|---|
 | Gates, patch-id, verdict, git hooks, `vs ci` (guarantee) | core | core | core | core |
 | Headless runner (`attested_by: vs`) | `claude -p --json-schema` | `codex exec --output-schema` | `grok -p`; output shape undocumented, so only a bare findings document passes | `agy -p --json-schema`; exits 0 on a denial, so `status` is checked |
-| Runner read-only | tools allowlist + `dontAsk` | OS sandbox `read-only` | none (deny rules in `.grok/config.toml`) | none |
+| Runner permissions (reads, tests and probes in the worktree) | tools allowlist + `dontAsk`, no Edit/Write | OS sandbox `workspace-write` on the worktree | none (deny rules in `.grok/config.toml`) | none |
 | Write isolation for every runner | disposable worktree; author-tree changes are INCONCLUSIVE | same | same | same |
 | In-session verifier (`attested_by: self`) | `.claude/agents/` | `.codex/agents/*.toml` | `.grok/agents/` (`readonly: true`) | `.agents/agents/` |
 | End-of-turn hook (non-blocking; `--block` opt-in) | Stop | Stop | `stop` with `failClosed: true` | Stop |

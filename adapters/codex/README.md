@@ -7,11 +7,13 @@
 | `hooks.json` | `.codex/hooks.json` (trust it with `/hooks`) |
 
 **Runner** (verified against the Codex CLI reference, 2026-12-04): `codex exec`
-`--sandbox read-only`, `--ephemeral`, `--output-schema FILE`, `--output-last-message FILE`,
-`-C DIR`, prompt `-` from stdin. To pin a model per tier add `"-m", "{model}"` and set a
-concrete `model` per tier in the profile `tiers`; `-c model_reasoning_effort="{effort}"` is unverified. Unverified risks,
-both fail closed: strict structured output may reject optional schema properties, and the
-read-only sandbox may block the temp directory `vs patch-id` needs (Windows sandbox: TODO).
+`--sandbox workspace-write` with `-C {worktree}` (writes only in the disposable worktree and
+the temp dir, no network, so the verifier can run tests and probes), `--ephemeral`, `--output-schema FILE`, `--output-last-message FILE`,
+prompt `-` from stdin. `{schema}` is a copy of the findings schema without `$schema`/`$id`;
+the output is validated against the canonical schema by the kit. To pin a model per tier add `"-m", "{model}"` and set a
+concrete `model` per tier in the profile `tiers`; `-c model_reasoning_effort="{effort}"` is unverified. Unverified risk,
+fail closed: strict structured output may reject optional schema properties (Windows
+sandbox: TODO). Use `--sandbox read-only` if the repository's tests are not trusted to run.
 
 **Subagent**: fields per design §2.1, unverified. Codex subagents inherit the session
 sandbox, so the in-session path is not read-only; it is `attested_by: self`.

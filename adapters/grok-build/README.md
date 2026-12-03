@@ -13,8 +13,9 @@ profile alias `cursor` is accepted.
 `--output-format json`, `--cwd`, `-m`. The JSON field names, a JSON-schema option and the
 exit codes are **undocumented**, so the `grok-json` extractor accepts only a bare findings
 document and any other exit or shape is INCONCLUSIVE. There is no read-only flag: add
-`[permission]` deny rules in `.grok/config.toml` (syntax unverified); the disposable
-worktree is the write isolation. Do not add `--always-approve`.
+`[permission]` deny rules in `.grok/config.toml` (syntax unverified) that still allow
+read-only shell commands and your test commands, so the verifier can run probes; the
+disposable worktree is the write isolation. Do not add `--always-approve`.
 
 **Subagent**: `readonly: true` (documented); `effort` goes in `model` as
 `<model>[effort=high]`. It is `attested_by: self`.

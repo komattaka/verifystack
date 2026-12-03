@@ -15,10 +15,15 @@ The model and effort per tier come from the profile (``.verifystack/profile.yaml
 A legacy ``tiers`` object in ``verdict.runner`` is honoured only without an installed profile;
 when both define a tier differently it is a configuration error.
 
-Placeholders in ``argv``: ``{worktree}``, ``{schema}`` (findings schema path),
-``{schema_json}`` (its content), ``{model}``, ``{effort}``, ``{prompt}`` (the full brief
-text) and ``{last_message}`` (a file outside both trees the tool writes its last message
-to). An unknown placeholder is a configuration error.
+Placeholders in ``argv``: ``{worktree}``, ``{schema}`` (path of the runner copy of the
+findings schema), ``{schema_json}`` (its content), ``{model}``, ``{effort}``, ``{prompt}``
+(the full brief text) and ``{last_message}`` (a file outside both trees the tool writes its
+last message to). An unknown placeholder is a configuration error.
+
+The runner copy is the canonical findings schema without the annotation keywords vendor
+validators reject (``claude -p --json-schema`` fails on the draft 2020-12 ``$schema``). The
+canonical file is never changed, and the output is always validated against it by the kit's
+own validator.
 
 Every way the run can go wrong ends INCONCLUSIVE, never PASS: a non-zero or unknown exit,
 a timeout, a refusal, a denied action, output no extractor can parse, or any change to
@@ -157,6 +162,48 @@ def render_argv(template: List[str], values: Dict[str, Optional[str]]) -> List[s
         out.append(_PLACEHOLDER.sub(sub, token))
     if out[0] in ("python", "python3") and sys.executable:
         out[0] = sys.executable  # same interpreter resolution as the Layer 1 gate
+    return out
+
+
+# --------------------------------------------------------------------------- runner schema copy
+
+# Annotations only: dropping them changes no validation outcome of this self-contained schema.
+_SCHEMA_STRIP = ("$schema", "$id", "$comment")
+# Draft 2020-12-only keywords a draft-07 validator does not know. Stripping one would change
+# what the vendor tool enforces, so it is a configuration error instead (fail closed).
+_SCHEMA_REJECT = (
+    "$defs", "$anchor", "$dynamicRef", "$dynamicAnchor", "prefixItems",
+    "unevaluatedProperties", "unevaluatedItems", "dependentRequired", "dependentSchemas",
+)
+_SCHEMA_MAPS = ("properties", "patternProperties", "definitions")
+_SCHEMA_ONE = ("items", "additionalProperties", "additionalItems", "not", "if", "then", "else",
+               "contains", "propertyNames")
+_SCHEMA_LISTS = ("allOf", "anyOf", "oneOf")
+
+
+def runner_schema(schema: Any, where: str = "#") -> Any:
+    """A copy of ``schema`` that vendor CLIs accept. Never mutates its input."""
+    if not isinstance(schema, dict):
+        return schema
+    out: Dict[str, Any] = {}
+    for key, value in schema.items():
+        if key in _SCHEMA_STRIP:
+            continue
+        if key in _SCHEMA_REJECT:
+            raise verdict.ConfigError(
+                f"the findings schema uses {key!r} at {where}, which the runner tools do not support",
+                "keep schemas/findings.schema.json within draft-07 keywords",
+            )
+        if key in _SCHEMA_MAPS and isinstance(value, dict):
+            out[key] = {name: runner_schema(sub, f"{where}/{key}/{name}") for name, sub in value.items()}
+        elif key in _SCHEMA_ONE and isinstance(value, list):  # tuple-form items
+            out[key] = [runner_schema(sub, f"{where}/{key}/{i}") for i, sub in enumerate(value)]
+        elif key in _SCHEMA_ONE:
+            out[key] = runner_schema(value, f"{where}/{key}")
+        elif key in _SCHEMA_LISTS and isinstance(value, list):
+            out[key] = [runner_schema(sub, f"{where}/{key}/{i}") for i, sub in enumerate(value)]
+        else:
+            out[key] = value  # keyword values (enum, const, required, ...) are data, copied as is
     return out
 
 
@@ -404,7 +451,10 @@ def _brief_text(
     )
     procedure = (kit / "templates" / "verifier-brief.md").read_text(encoding="utf-8")
     text += "\n---\n\n" + procedure.strip() + "\n"
-    text += "\nYou run in a disposable worktree launched by `vs review --runner`. Do not edit files.\n"
+    text += (
+        "\nYou run in a disposable worktree launched by `vs review --runner`: run the project's tests and"
+        " your probes here (nothing reaches the author's tree). Never edit the changed files.\n"
+    )
     return text, review.brief_meta(binding, tier, reasons, evidence, tm_sha)
 
 
@@ -472,12 +522,14 @@ def run(
         with DisposableWorktree(root, commit, binding.head_tree) as wt:
             brief, meta = _brief_text(root, wt.path, binding, cfg, required, reasons, tm_text, tm_sha)
             review.write_brief(root, binding, brief, meta)
-            schema_path = findings.schema_path(findings.SCHEMA_FILE)
+            schema_json = json.dumps(runner_schema(fschema), separators=(",", ":"))
+            schema_copy = wt.tmp / "findings.runner.schema.json"  # outside both trees
+            schema_copy.write_text(schema_json + "\n", encoding="utf-8")
             last_message = wt.tmp / "last-message.json"
             values: Dict[str, Optional[str]] = {
                 "worktree": str(wt.path),
-                "schema": str(schema_path),
-                "schema_json": json.dumps(json.loads(schema_path.read_text(encoding="utf-8")), separators=(",", ":")),
+                "schema": str(schema_copy),
+                "schema_json": schema_json,
                 "model": spec.get("model") if spec else None,
                 "effort": spec.get("effort") if spec else None,
                 "prompt": brief,

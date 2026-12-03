@@ -2,7 +2,7 @@
   "tool": "codex",
   "argv": [
     "codex", "exec",
-    "--sandbox", "read-only",
+    "--sandbox", "workspace-write",
     "--ephemeral",
     "--output-schema", "{schema}",
     "--output-last-message", "{last_message}",
@@ -12,5 +12,5 @@
   "extract": "codex-last-message",
   "stdin": "brief",
   "timeout_seconds": 1800,
-  "isolation": "worktree+sandbox-read-only"
+  "isolation": "worktree+sandbox-workspace-write"
 }

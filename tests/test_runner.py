@@ -36,6 +36,11 @@ mode = sys.argv[1]
 brief = sys.stdin.read() if mode != "argv-prompt" else sys.argv[2]
 if mode == "argv-prompt":
     mode = "ok"
+if mode == "schema-args":  # {schema_json} and {schema}: the sanitized runner copy, identical
+    sj, sp = sys.argv[2], sys.argv[3]
+    if "$schema" in sj or "$id" in sj or json.loads(Path(sp).read_text("utf-8")) != json.loads(sj):
+        sys.exit(8)
+    mode = "ok"
 
 def vs_cmd(kind):
     m = re.search(r"`(python3 [^`]*? " + kind + r" [^`]*)`", brief)
@@ -330,6 +335,82 @@ class RunnerConfigTests(RunnerRepoCase):
             with self.subTest(tool):
                 cfg = runner.parse_runner(json.loads((KIT_ROOT / "adapters" / tool / "runner.json").read_text("utf-8")))
                 self.assertEqual(cfg.tool, tool)
+
+
+class RunnerSchemaTests(RunnerRepoCase):
+    """The runner gets a sanitized schema copy; the canonical schema and its validation stay."""
+
+    def test_runner_copy_drops_annotations_only(self) -> None:
+        from verifystack import findings, jsonschema_lite
+
+        canonical_path = KIT_ROOT / "schemas" / "findings.schema.json"
+        before = canonical_path.read_bytes()
+        canonical = findings.load_schema(findings.SCHEMA_FILE)
+        snapshot = json.dumps(canonical, sort_keys=True)
+        copy = runner.runner_schema(canonical)
+        self.assertEqual(json.dumps(canonical, sort_keys=True), snapshot)  # input not mutated
+        self.assertEqual(canonical_path.read_bytes(), before)
+        self.assertIn("$schema", canonical)
+        for key in ("$schema", "$id", "$comment"):
+            self.assertNotIn(key, json.dumps(copy))
+        stripped = {k: v for k, v in canonical.items() if k not in ("$schema", "$id")}
+        self.assertEqual(copy, stripped)
+        good = {"schema": "verifystack/findings@1", "patch_id": "a" * 40,
+                "verifier": {"tool": "t", "model": "m", "model_family": "f", "tier": "light"},
+                "coverage": {"paths_reviewed": ["a.py"], "categories_checked": CATS},
+                "findings": [], "summary": "s"}
+        bad = dict(good, findings=[{"id": "F1", "status": "MAYBE"}])
+        for schema in (canonical, copy):
+            self.assertEqual(jsonschema_lite.validate(good, schema), [])
+            self.assertNotEqual(jsonschema_lite.validate(bad, schema), [])
+
+    def test_property_names_are_kept_and_2020_keywords_fail_closed(self) -> None:
+        schema = {"$schema": "x", "type": "object", "properties": {"$id": {"type": "string", "$comment": "c"}},
+                  "anyOf": [{"$id": "y", "required": ["$id"]}], "items": [{"$schema": "z"}]}
+        self.assertEqual(runner.runner_schema(schema), {
+            "type": "object", "properties": {"$id": {"type": "string"}},
+            "anyOf": [{"required": ["$id"]}], "items": [{}]})
+        for key in ("$defs", "prefixItems", "unevaluatedProperties"):
+            with self.subTest(key), self.assertRaises(verdict.ConfigError):
+                runner.runner_schema({"properties": {"a": {key: {}}}})
+
+    def test_runner_receives_the_sanitized_copy(self) -> None:
+        self.configure("schema-args", extra_argv=["{schema_json}", "{schema}"])
+        self.gate()
+        proc = self.runner()
+        self.assertEqual(proc.returncode, 0, self.out_text(proc))
+        self.assertEqual(self.verdict_doc()["runner"]["outcome"], "ok")
+
+    def test_shipped_claude_runner_passes_the_schema_json(self) -> None:
+        cfg = json.loads((KIT_ROOT / "adapters" / "claude-code" / "runner.json").read_text("utf-8"))
+        argv = cfg["argv"]
+        self.assertEqual(argv[argv.index("--json-schema") + 1], "{schema_json}")
+
+
+class AdapterPermissionTests(unittest.TestCase):
+    """The verifier may read with the shell and run tests and probes, inside the disposable worktree only."""
+
+    def _argv(self, tool: str) -> List[str]:
+        return json.loads((KIT_ROOT / "adapters" / tool / "runner.json").read_text("utf-8"))["argv"]
+
+    def test_claude_allowlist_covers_reads_tests_and_probes_but_no_edits(self) -> None:
+        argv = self._argv("claude-code")
+        allowed = argv[argv.index("--allowedTools") + 1].split(",")
+        for rule in ("Bash(cat *)", "Bash(ls *)", "Bash(head *)", "Bash(tail *)", "Bash(wc *)",
+                     "Bash(git diff *)", "Bash(git log *)", "Bash(git show *)",
+                     "Bash(python3 .verifystack/scripts/vs.py diff *)",
+                     "Bash(python3 .verifystack/scripts/vs.py patch-id *)",
+                     "Bash(python3 .verifystack/scripts/vs.py gate *)", "Bash(python3 *)"):
+            self.assertIn(rule, allowed)
+        self.assertNotIn("Bash", allowed)  # never an unrestricted shell
+        self.assertFalse([r for r in allowed if r.startswith(("Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch"))])
+        self.assertEqual(argv[argv.index("--tools") + 1], "Read,Grep,Glob,Bash")
+        self.assertEqual(argv[argv.index("--permission-mode") + 1], "dontAsk")
+
+    def test_codex_writes_only_in_the_worktree(self) -> None:
+        argv = self._argv("codex")
+        self.assertEqual(argv[argv.index("--sandbox") + 1], "workspace-write")
+        self.assertEqual(argv[argv.index("-C") + 1], "{worktree}")
 
 
 class ExtractorTests(unittest.TestCase):
