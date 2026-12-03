@@ -12,6 +12,7 @@ Claude Code, Codex, Cursor, etc.) without locking into any vendor CLI.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import re
 import sys
@@ -70,6 +71,36 @@ def _has_test_files(root: Path, pattern: str) -> bool:
     return False
 
 
+_PYTEST_IMPORT_RE = re.compile(r"^\s*(?:import pytest\b|from pytest\b)", re.MULTILINE)
+_TOP_LEVEL_TEST_FN_RE = re.compile(r"^(?:async\s+)?def test_\w*\(", re.MULTILINE)
+_TESTCASE_SUBCLASS_RE = re.compile(r"^class\s+\w+\([^)]*TestCase[^)]*\)", re.MULTILINE)
+
+
+def _detect_pytest(target_repo: Path, manifest_text: str) -> bool:
+    """True when the repository shows pytest signals; otherwise callers fall back to unittest."""
+    if "pytest" in manifest_text:  # pyproject (incl. [tool.pytest*], dependency groups), requirements*.txt, setup.py
+        return True
+    if (target_repo / "pytest.ini").is_file():
+        return True
+    for rel in ("conftest.py", "tests/conftest.py", "test/conftest.py"):
+        if (target_repo / rel).is_file():
+            return True
+    for rel, sections in (("tox.ini", ("[pytest]",)), ("setup.cfg", ("[tool:pytest]", "[pytest]"))):
+        text = _read_text_safe(target_repo / rel).lower()
+        if any(sec in text for sec in sections):
+            return True
+    for pattern in ("test_*.py", "*_test.py"):
+        for match in target_repo.rglob(pattern):
+            if any(part in SKIP_DIRS for part in match.relative_to(target_repo).parts):
+                continue
+            text = _read_text_safe(match)
+            if _PYTEST_IMPORT_RE.search(text):
+                return True
+            if _TOP_LEVEL_TEST_FN_RE.search(text) and not _TESTCASE_SUBCLASS_RE.search(text):
+                return True
+    return False
+
+
 def _detect_python(target_repo: Path, notes: list[str]) -> tuple[bool, list[list[str]], str]:
     py_manifests = [
         p
@@ -81,16 +112,23 @@ def _detect_python(target_repo: Path, notes: list[str]) -> tuple[bool, list[list
         )
         if p.is_file()
     ]
+    req_files = sorted(p for p in target_repo.glob("requirements*.txt") if p.is_file())
+    manifest_paths = list(dict.fromkeys([*py_manifests, *req_files]))
     has_py = bool(py_manifests) or _has_test_files(target_repo, "test_*.py")
     if not has_py:
         return False, [], ""
 
-    combined = "\n".join(_read_text_safe(p).lower() for p in py_manifests)
+    combined = "\n".join(_read_text_safe(p).lower() for p in manifest_paths)
     cmds: list[list[str]] = []
     # Portable token: quality_gate.py remaps a leading `python`/`python3` to the
     # interpreter running the gate (sys.executable), so gates.json works on any OS.
-    if "pytest" in combined or (target_repo / "pytest.ini").is_file():
+    if _detect_pytest(target_repo, combined):
         cmds.append(["python", "-m", "pytest", "-q"])
+        if importlib.util.find_spec("pytest") is None:
+            notes.append(
+                "pytest was chosen but the interpreter running init cannot import it; install the project's "
+                "test dependencies into the interpreter that runs the gate (`python3 .verifystack/quality_gate.py`; Windows: `py -3 ...`)."
+            )
     elif _has_test_files(target_repo, "test_*.py"):
         if (target_repo / "tests").is_dir() and _has_test_files(target_repo / "tests", "test_*.py"):
             cmds.append(["python", "-m", "unittest", "discover", "-s", "tests", "-v"])

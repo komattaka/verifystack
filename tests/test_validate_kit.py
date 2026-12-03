@@ -491,6 +491,147 @@ class VerifyStackTests(unittest.TestCase):
             self.assertTrue(ok)
             self.assertEqual(score, 100.0)
 
+    # ---- zero-test false-pass guard (F8) ----
+
+    @staticmethod
+    def _shell_quote(path: str) -> str:
+        return subprocess.list2cmdline([path]) if sys.platform == "win32" else shlex.quote(path)
+
+    def _gate_repo(self, tmp: str, commands: list) -> Path:
+        repo = Path(tmp) / "zero_repo"
+        repo.mkdir()
+        (repo / "docs" / "decisions").mkdir(parents=True)
+        shutil.copy2(KIT_ROOT / "templates" / "decision-ledger.md", repo / "docs" / "decisions" / "decision-ledger.md")
+        (repo / ".verifystack").mkdir()
+        (repo / ".verifystack" / "gates.json").write_text(json.dumps({"quality_gate_commands": commands}), encoding="utf-8")
+        _init_git_repo(repo)
+        subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "base"], cwd=repo, check=True, capture_output=True)
+        return repo
+
+    def test_quality_gate_fails_unittest_that_ran_zero_tests(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._gate_repo(tmp, [["python", "-m", "unittest", "discover", "-s", "tests", "-v"]])
+            (repo / "tests").mkdir()  # empty: 0 tests (exit 0 on <3.12, exit 5 on 3.12+)
+            ok, score, checks = quality_gate_mod.evaluate_gate(repo, static_only=False)
+            self.assertFalse(ok)
+            self.assertLess(score, 100.0)
+            gate = next(c for c in checks if c.name == "gate_cmd_1")
+            self.assertFalse(gate.passed)
+            self.assertIn("executed 0 tests", gate.detail)
+
+    def test_quality_gate_fails_ran_zero_tests_output_with_exit_zero(self) -> None:
+        # Simulates Python <3.12 on any interpreter: "Ran 0 tests" with exit 0.
+        res = quality_gate_mod._ran_zero_tests("unittest", 0, "\n----\nRan 0 tests in 0.000s\n\nOK\n")
+        self.assertTrue(res)
+        self.assertFalse(quality_gate_mod._ran_zero_tests("unittest", 0, "Ran 3 tests in 0.1s\n\nOK\n"))
+
+    def test_quality_gate_fails_pytest_like_exit_five_and_allow_zero_tests_opt_out(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = Path(tmp) / "stub_runner.py"
+            stub.write_text("import sys\nprint('no tests ran in 0.01s')\nsys.exit(5)\n", encoding="utf-8")
+            # Shell-style wrapper so the recognised `python -m pytest` shape is not required: use the bare
+            # `pytest` executable name via a shim directory on PATH.
+            shim_dir = Path(tmp) / "bin"
+            shim_dir.mkdir()
+            if sys.platform == "win32":
+                shim = shim_dir / "pytest.cmd"
+                shim.write_text(f"@echo off\r\n{self._shell_quote(sys.executable)} {self._shell_quote(str(stub))}\r\n", encoding="utf-8")
+            else:
+                shim = shim_dir / "pytest"
+                shim.write_text(f"#!/bin/sh\nexec {self._shell_quote(sys.executable)} {self._shell_quote(str(stub))} \"$@\"\n", encoding="utf-8")
+                shim.chmod(0o755)
+            old_path = os.environ["PATH"]
+            os.environ["PATH"] = f"{shim_dir}{os.pathsep}{old_path}"
+            try:
+                repo = self._gate_repo(tmp, [["pytest", "-q"]])
+                ok, _, checks = quality_gate_mod.evaluate_gate(repo, static_only=False)
+                self.assertFalse(ok)
+                gate = next(c for c in checks if c.name == "gate_cmd_1")
+                self.assertIn("executed 0 tests", gate.detail)
+
+                (repo / ".verifystack" / "gates.json").write_text(
+                    json.dumps({"quality_gate_commands": [{"command": ["pytest", "-q"], "allow_zero_tests": True}]}),
+                    encoding="utf-8",
+                )
+                ok2, score2, _ = quality_gate_mod.evaluate_gate(repo, static_only=False)
+                self.assertTrue(ok2)
+                self.assertEqual(score2, 100.0)
+            finally:
+                os.environ["PATH"] = old_path
+
+    def test_quality_gate_surfaces_missing_runner_module_and_leaves_non_test_gates_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._gate_repo(
+                tmp,
+                [["python", "-m", "definitely_missing_runner_xyz"], ["python", "-m", "unittest", "no_such_module_xyz"]],
+            )
+            _, _, checks = quality_gate_mod.evaluate_gate(repo, static_only=False)
+            self.assertNotIn("0 tests", next(c for c in checks if c.name == "gate_cmd_1").detail)
+            self.assertIn("exit 1", next(c for c in checks if c.name == "gate_cmd_1").detail)
+            self.assertEqual(quality_gate_mod._test_runner_kind(["python", "-m", "pytest"]), "pytest")
+            self.assertEqual(quality_gate_mod._test_runner_kind(["python3", "-m", "unittest", "discover"]), "unittest")
+            self.assertEqual(quality_gate_mod._test_runner_kind(["pytest"]), "pytest")
+            self.assertIsNone(quality_gate_mod._test_runner_kind(["ruff", "check", "."]))
+            gate2 = next(c for c in checks if c.name == "gate_cmd_2")
+            self.assertFalse(gate2.passed)
+            self.assertIn("No module named", gate2.detail)
+            self.assertNotIn("No module named", next(c for c in checks if c.name == "gate_cmd_1").detail)
+
+    def test_quality_gate_normal_unittest_project_still_scores_100(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._gate_repo(tmp, [["python", "-m", "unittest", "discover", "-s", "tests", "-v"]])
+            (repo / "tests").mkdir()
+            (repo / "tests" / "test_ok.py").write_text(
+                "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertEqual(1, 1)\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "tests"], cwd=repo, check=True, capture_output=True)
+            ok, score, _ = quality_gate_mod.evaluate_gate(repo, static_only=False)
+            self.assertTrue(ok)
+            self.assertEqual(score, 100.0)
+
+    def test_init_project_pytest_vs_unittest_detection(self) -> None:
+        def cmds(files: dict[str, str]) -> list[list[str]]:
+            with tempfile.TemporaryDirectory() as tmp:
+                repo = Path(tmp) / "proj"
+                for rel, text in files.items():
+                    f = repo / rel
+                    f.parent.mkdir(parents=True, exist_ok=True)
+                    f.write_text(text, encoding="utf-8")
+                return init_project(KIT_ROOT, repo, profile="generic", dry_run=True)["detected"]["candidate_commands"]
+
+        pytest_cmd = [["python", "-m", "pytest", "-q"]]
+        unittest_cmd = [["python", "-m", "unittest", "discover", "-s", "tests", "-v"]]
+        self.assertEqual(cmds({"tests/test_mod.py": "def test_x():\n    assert 1\n"}), pytest_cmd)
+        self.assertEqual(cmds({"tests/test_mod.py": "import pytest\n"}), pytest_cmd)
+        self.assertEqual(
+            cmds({"tests/test_mod.py": "import unittest\nclass T(unittest.TestCase):\n    def test_x(self): pass\n"}),
+            unittest_cmd,
+        )
+        self.assertEqual(
+            cmds({"tests/test_mod.py": "import unittest\nclass T(unittest.TestCase):\n    def test_x(self): pass\n",
+                  "tests/conftest.py": ""}),
+            pytest_cmd,
+        )
+        self.assertEqual(
+            cmds({"tests/test_mod.py": "import unittest\nclass T(unittest.TestCase):\n    def test_x(self): pass\n",
+                  "pyproject.toml": "[tool.pytest.ini_options]\naddopts = '-q'\n"}),
+            pytest_cmd,
+        )
+        self.assertEqual(
+            cmds({"tests/test_mod.py": "import unittest\nclass T(unittest.TestCase):\n    def test_x(self): pass\n",
+                  "requirements-dev.txt": "pytest>=7\n"}),
+            pytest_cmd,
+        )
+        self.assertEqual(
+            cmds({"tests/test_mod.py": "import unittest\nclass T(unittest.TestCase):\n    def test_x(self): pass\n",
+                  "setup.cfg": "[tool:pytest]\naddopts = -q\n"}),
+            pytest_cmd,
+        )
+
+
     def test_installer_excludes_pycache_and_skips_starter_gate_when_project_gate_exists(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             fake_kit = Path(tmp) / "kit"

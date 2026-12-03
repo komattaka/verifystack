@@ -160,16 +160,57 @@ def _resolve_command(cmd: list[str]) -> list[str]:
     return list(cmd)
 
 
+ZERO_TESTS_REASON = "test runner executed 0 tests -- treated as failure (no evidence is not a pass)"
+_UNITTEST_RAN = re.compile(r"^Ran (\d+) tests?\b", re.MULTILINE)
+_PYTEST_ZERO = re.compile(r"\bno tests ran\b|\bcollected 0 items\b", re.IGNORECASE)
+_NO_MODULE = re.compile(r"^.*No module named .*$", re.MULTILINE)
+
+
+def _test_runner_kind(cmd: list[str]) -> str | None:
+    """Return 'unittest' or 'pytest' when cmd is a recognised Python test runner, else None."""
+    exe = Path(cmd[0]).name.lower()
+    if exe in ("pytest", "pytest.exe", "py.test"):
+        return "pytest"
+    if re.fullmatch(r"python(?:3(?:\.\d+)?)?(?:\.exe)?", exe) and len(cmd) >= 3 and cmd[1] == "-m":
+        if cmd[2] in ("unittest", "pytest"):
+            return cmd[2]
+    return None
+
+
+def _ran_zero_tests(kind: str, returncode: int, output: str) -> bool:
+    """True when a recognised runner provides no evidence that any test executed (same verdict on every Python)."""
+    if returncode == 5:  # pytest: no tests collected; unittest on 3.12+: no tests ran
+        return True
+    if kind == "unittest":
+        counts = [int(n) for n in _UNITTEST_RAN.findall(output)]
+        # unittest always prints "Ran N tests"; a clean exit without it is absent evidence too.
+        return (not counts and returncode == 0) or (bool(counts) and sum(counts) == 0)
+    return bool(_PYTEST_ZERO.search(output))
+
+
+def _normalize_gate_entry(entry: object) -> tuple[list[str], bool] | None:
+    """Accept ["cmd", ...] or {"command": [...], "allow_zero_tests": bool}; None when malformed."""
+    allow_zero = False
+    if isinstance(entry, dict):
+        allow_zero = entry.get("allow_zero_tests") is True
+        entry = entry.get("command")
+    if not isinstance(entry, list) or not entry:
+        return None
+    return [str(part) for part in entry], allow_zero
+
+
 def check_configured_commands(repo_root: Path, static_only: bool) -> list[CheckResult]:
     cfg_path = repo_root / ".verifystack" / "gates.json"
     if static_only or not cfg_path.is_file():
         return []
     data = json.loads(cfg_path.read_text(encoding="utf-8"))
     results: list[CheckResult] = []
-    for idx, cmd in enumerate(data.get("quality_gate_commands", [])):
-        if not isinstance(cmd, list) or not cmd:
+    for idx, raw_entry in enumerate(data.get("quality_gate_commands", [])):
+        normalized = _normalize_gate_entry(raw_entry)
+        if normalized is None:
             continue
-        resolved_cmd = _resolve_command([str(part) for part in cmd])
+        cmd, allow_zero_tests = normalized
+        resolved_cmd = _resolve_command(cmd)
         try:
             proc = subprocess.run(resolved_cmd, cwd=repo_root, capture_output=True, text=True, check=False)
         except OSError as exc:
@@ -184,14 +225,29 @@ def check_configured_commands(repo_root: Path, static_only: bool) -> list[CheckR
                 )
             )
             continue
+        passed = proc.returncode == 0
+        extra = ""
+        kind = _test_runner_kind(cmd)
+        if kind:
+            output = f"{proc.stdout}\n{proc.stderr}"
+            if _ran_zero_tests(kind, proc.returncode, output):
+                if allow_zero_tests:
+                    passed = proc.returncode in (0, 5)
+                    extra = "; 0 tests executed (allowed by allow_zero_tests)"
+                else:
+                    passed = False
+                    extra = f"; {ZERO_TESTS_REASON}"
+            missing = _NO_MODULE.search(output)
+            if missing and proc.returncode != 0:
+                extra += f"; {missing.group(0).strip()} (install the project's test dependencies into the interpreter that runs the gate)"
         results.append(
             CheckResult(
                 name=f"gate_cmd_{idx + 1}",
-                score=20.0 if proc.returncode == 0 else 0.0,
+                score=20.0 if passed else 0.0,
                 max_score=20.0,
                 hard=True,
-                passed=proc.returncode == 0,
-                detail=f"{' '.join(cmd)} -> exit {proc.returncode}",
+                passed=passed,
+                detail=f"{' '.join(cmd)} -> exit {proc.returncode}{extra}",
             )
         )
     return results
