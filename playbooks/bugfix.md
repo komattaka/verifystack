@@ -4,7 +4,7 @@
 Fixing a reproducible defect with a clear expected behavior and localized scope.
 
 ## Roles
-- Diagnosis: `fast_scan` -> `reasoning`
+- Diagnosis: `researcher` -> `reasoning`
 - Implementation: `execution`
 - Verification: `verifier` (if shared contracts or non-trivial logic changed)
 
@@ -23,4 +23,4 @@ Fixing a reproducible defect with a clear expected behavior and localized scope.
 - Failing-before / passing-after reproduction evidence (**Measured**), zero weakened assertions ([no-test-weakening.md](../principles/no-test-weakening.md)).
 
 ## Stop Conditions
-- Same root cause fails twice consecutively -> stop and re-plan ([stop-after-two-failures.md](../principles/stop-after-two-failures.md)).
+- A failed round follows the ladder: fresh implementer, then a higher tier, then stop ([escalation-ladder.md](../principles/escalation-ladder.md)).

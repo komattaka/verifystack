@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from . import KIT_VERSION, findings, jsonschema_lite, patchid
+from . import KIT_VERSION, findings, jsonschema_lite, ladder, patchid, profiles
 
 EXIT_PASS = 0
 EXIT_FAIL = 1
@@ -128,11 +128,16 @@ def load_config(repo_root: Path) -> VerdictConfig:
 
 
 def cross_family_required(repo_root: Path) -> bool:
-    """S6 hook: ``roles.verifier.cross_family`` from the profile (read with miniyaml).
+    """R5: ``roles.verifier.cross_family`` of the installed profile (read with miniyaml).
 
-    Until profiles are parsed by the core, the kit default ``cross_family: false`` applies.
+    No installed profile means the kit default ``false``. An unreadable or invalid profile is a
+    configuration error: the core never guesses what the owner meant.
     """
-    return False
+    try:
+        profile = profiles.load(repo_root)
+    except profiles.ProfileError as exc:
+        raise ConfigError(exc.message, exc.hint) from exc
+    return profile.cross_family if profile is not None else False
 
 
 # --------------------------------------------------------------------------- git reads
@@ -554,6 +559,7 @@ def build_document(
     tier, tier_reasons = required_tier(stats, cfg)
     data = fdoc.data or {}
     ver = data.get("verifier") or {}
+    branch = current_branch(repo_root)
     doc: Dict[str, Any] = {
         "schema": SCHEMA_ID,
         "kit_version": KIT_VERSION,
@@ -562,7 +568,7 @@ def build_document(
         "base": {"ref": binding.base_ref, "sha": binding.base_sha},
         "head": binding.head,
         "head_tree": binding.head_tree,
-        "branch": current_branch(repo_root),
+        "branch": branch,
         "diff": stats.as_json(),
         "required_tier": tier,
         "required_tier_reasons": tier_reasons,
@@ -578,7 +584,7 @@ def build_document(
             "attested_by": attested_by,
         },
         "runner": runner,
-        "round": None,  # S6: derived from the branch's local verdicts since its last PASS
+        "round": ladder.failed_rounds_before(repo_root, branch, binding.patch_id) + 1,
         "threat_model_sha256": read_threat_model_sha(repo_root, binding.patch_id),
         "layer1": read_layer1(repo_root, binding.patch_id, verdict_schema),
         "findings_document": {"valid": fdoc.valid, "errors": list(fdoc.errors), "sha256": fdoc.sha256},

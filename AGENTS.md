@@ -10,7 +10,7 @@
 
 ## 2. Hard Stop Conditions
 Stop immediately, report exact facts/logs, and ask the user or re-plan when any condition fires:
-- Same root cause fails **2 consecutive times** ([stop-after-two-failures.md](principles/stop-after-two-failures.md)).
+- Review or gate failures follow the **escalation ladder**: round 3 (or round 2 at the top tier) is a STOP ([escalation-ladder.md](principles/escalation-ladder.md)); `vs status` shows the round.
 - **2+ divergent design approaches** require product/human judgment.
 - Modifying a **shared hub contract** (types, DB/API schema, dependency manifest, core router) during a `feature-light` task -> escalate to [feature-planned.md](playbooks/feature-planned.md).
 - Any instruction conflicts with `decision-ledger.md`.
@@ -21,7 +21,7 @@ Before editing in concurrent worker (`worktree`/`share`/multi-session) or hub-ad
 - Multi-agent / parallel sessions MUST use `git worktree` or isolated workspaces (`share`/`branch`). Never share one mutable working tree across concurrent writers.
 
 ## 4. Capability Role Routing
-Playbooks and skills reference abstract roles (`reasoning`, `execution`, `fast_scan`, `verifier`). Resolve concrete models strictly from your harness profile:
+Playbooks and skills reference abstract roles (`reasoning`, `execution`, `researcher`, `verifier`) and tiers (`light`, `standard`, `high`). Resolve concrete models strictly from your harness profile; use the tool's native orchestration, the kit defines only the verifier ([native-orchestrator-first.md](principles/native-orchestrator-first.md)):
 - Generic (any agent): [generic.yaml](profiles/generic.yaml)
 - Antigravity: [antigravity.yaml](profiles/antigravity.yaml)
 - Claude Code: [claude-code.yaml](profiles/claude-code.yaml)

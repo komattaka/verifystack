@@ -8,7 +8,7 @@ description: Decision-Ledger-first codebase archaeology skill that traces how co
 > Enforces [ledger-precedence.md](../../principles/ledger-precedence.md) before any diagnosis or refactor ([investigate.md](../../playbooks/investigate.md)).
 
 ## Role
-- `fast_scan` -> `reasoning`
+- `researcher` -> `reasoning`
 
 ## Procedure
 1. **Check Institutional Memory First ("WHY")**:

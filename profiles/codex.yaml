@@ -1,29 +1,34 @@
 # Codex Harness Profile
+# Maps the abstract roles to Codex session and review workflows. Codex runs as a single agent by
+# default; this profile adds no delegation instruction. Model names are `default` (the tool's
+# configured model): pin one per tier here if you want to.
 harness: codex
-notes: >
-  Maps abstract capability roles to Codex session and review workflows.
-  Playbooks reference role names only, keeping workflows portable across harnesses.
+orchestration: native
+
+tiers:  # ordered low -> high; names fixed by the kit
+  light: {model: default, effort: low}
+  standard: {model: default, effort: medium}
+  high: {model: default, effort: high}
 
 roles:
   reasoning:
-    tier: high_reasoning
+    tier: high
     preferred_family: user_selected_reasoning_model
-    usage: "Architecture planning, shared-hub escalation arbitration, Stop Condition resolution"
+    usage: "Architecture planning, shared-hub escalation arbitration, ladder step 3 intervention"
   execution:
-    tier: coding_agent
+    tier: standard
     preferred_family: user_selected_coding_model
-    usage: "Targeted code edits, regression tests, mutation-kill verification"
-  fast_scan:
-    tier: fast_explorer
+    usage: "Targeted code edits, regression tests"
+  researcher:
+    tier: light
     preferred_family: user_selected_fast_model
-    usage: "Parallel read-only codebase survey and blast-radius indexing"
+    usage: "Read-only codebase survey and blast-radius indexing"
   verifier:
-    tier: independent_review_session
+    tier: required
     preferred_family: user_selected_verifier_model
     isolation: fresh_context_read_only
-    require_cross_vendor: false
-    decomposed_criteria_count: 5
-    usage: "Layer 2 LLM-as-a-Verifier executed in an isolated fresh review context"
+    cross_family: false
+    usage: "Independent review in a separate read-only codex exec, tier computed per diff"
 
 parallelism:
   workspace_mode: git_worktree

@@ -5,7 +5,9 @@ Self-integrity validator for verifystack (stdlib only).
 Verifies:
 1. AGENTS.md exists and stays within the <= 90 line router budget.
 2. All relative Markdown links resolve to existing files inside the kit.
-3. All profiles/*.yaml define the 4 abstract capability roles.
+3. All profiles/*.yaml parse with the core's miniyaml subset and define the 4 abstract roles
+   (reasoning, execution, researcher, verifier), the light/standard/high `tiers`, `cross_family`
+   and `orchestration: native`; the Codex profile and AGENTS.md carry no blanket delegation rule.
 4. playbooks/, skills/, principles/ never hardcode concrete commercial model IDs.
 5. principles/*.md and skills/*/SKILL.md contain required YAML frontmatter keys.
 6. All Python scripts and templates pass py_compile.
@@ -24,7 +26,14 @@ import sys
 from pathlib import Path
 
 MAX_ROUTER_LINES = 90
-REQUIRED_ROLES = ("reasoning", "execution", "fast_scan", "verifier")
+REQUIRED_ROLES = ("reasoning", "execution", "researcher", "verifier")
+REQUIRED_PRINCIPLES = ("escalation-ladder", "native-orchestrator-first", "independent-verifier")
+REQUIRED_TEMPLATES = ("brief.md", "verifier-brief.md")
+BLANKET_DELEGATION = re.compile(
+    r"\b(?:always|must|should|never)\s+(?:delegate|spawn|fan[- ]?out)\b|\bdelegate\s+(?:all|every|everything)\b"
+    r"|\bspawn\s+(?:a\s+|an\s+)?(?:sub-?)?agents?\s+for\s+(?:every|each|all)\b",
+    re.IGNORECASE,
+)
 REQUIRED_REPLAY_KEYS = ("mode", "isolation", "recommended_command", "fallback")
 FORBIDDEN_MODEL_PATTERN = re.compile(
     r"\b(?:gemini-\d|gemini-pro|gemini-flash|claude-(?:opus|sonnet|haiku|\d)|(?:opus|sonnet|haiku)-\d|gpt-\d|gpt-4o|o1-(?:mini|preview)|o3-(?:mini|pro)|o4-mini)\b",
@@ -78,6 +87,40 @@ def check_markdown_links(kit_root: Path) -> list[str]:
     return errors
 
 
+def _profile_structure_errors(kit_root: Path, pf: Path, text: str) -> list[str]:
+    """Parse a profile with the core's miniyaml and validate tiers, roles, cross_family, orchestration."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from verifystack import miniyaml, profiles
+
+    rel = pf.relative_to(kit_root)
+    try:
+        data = miniyaml.loads(text)
+    except miniyaml.MiniYamlError as exc:
+        return [f"Profile {rel} is outside the miniyaml subset: {exc}"]
+    errors = [f"Profile {rel}: {problem}" for problem in profiles.validate(data)]
+    if isinstance(data, dict) and data.get("harness") != pf.stem:
+        errors.append(f"Profile {rel}: harness {data.get('harness')!r} must equal the file name {pf.stem!r}")
+    if pf.stem == "codex" and BLANKET_DELEGATION.search(text):
+        errors.append(f"Profile {rel} carries a blanket delegation instruction (D8)")
+    return errors
+
+
+def check_native_orchestration(kit_root: Path) -> list[str]:
+    errors: list[str] = []
+    agents_md = kit_root / "AGENTS.md"
+    if agents_md.is_file() and BLANKET_DELEGATION.search(agents_md.read_text(encoding="utf-8")):
+        errors.append("AGENTS.md carries a blanket delegation instruction (D8)")
+    for name in REQUIRED_PRINCIPLES:
+        if not (kit_root / "principles" / f"{name}.md").is_file():
+            errors.append(f"principles/{name}.md is missing")
+    if (kit_root / "principles" / "stop-after-two-failures.md").exists():
+        errors.append("principles/stop-after-two-failures.md must be replaced by principles/escalation-ladder.md")
+    for name in REQUIRED_TEMPLATES:
+        if not (kit_root / "templates" / name).is_file():
+            errors.append(f"templates/{name} is missing")
+    return errors
+
+
 def check_profiles(kit_root: Path) -> list[str]:
     profiles_dir = kit_root / "profiles"
     if not profiles_dir.is_dir():
@@ -91,6 +134,7 @@ def check_profiles(kit_root: Path) -> list[str]:
         for role in REQUIRED_ROLES:
             if not re.search(rf"^\s+{re.escape(role)}:", text, re.MULTILINE):
                 errors.append(f"Profile {pf.relative_to(kit_root)} missing required role '{role}:'")
+        errors.extend(_profile_structure_errors(kit_root, pf, text))
         replay_match = re.search(r"^replay_execution:[ \t]*(?:\n(?:[ \t]+[^\n]*|[ \t]*))*", text, re.MULTILINE)
         if not replay_match:
             errors.append(f"Profile {pf.relative_to(kit_root)} missing required section 'replay_execution:'")
@@ -269,6 +313,7 @@ def validate_kit(kit_root: Path) -> tuple[bool, list[str]]:
     errors.extend(check_router_budget(kit_root))
     errors.extend(check_markdown_links(kit_root))
     errors.extend(check_profiles(kit_root))
+    errors.extend(check_native_orchestration(kit_root))
     errors.extend(check_no_hardcoded_models(kit_root))
     errors.extend(check_frontmatter_schemas(kit_root))
     errors.extend(check_python_compile(kit_root))

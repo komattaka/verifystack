@@ -19,7 +19,7 @@ A tool's native in-loop self-check (a planner reviewing its own executor) never 
 the verifier: it is `attested_by: self` at most and INCONCLUSIVE at the high tier.
 
 Runner placeholders: `{worktree}`, `{schema}`, `{schema_json}`, `{model}`, `{effort}`
-(from `tiers`), `{prompt}` (the full brief), `{last_message}`. Extractors fail closed:
+(from the profile `tiers`, `.verifystack/profile.yaml`), `{prompt}` (the full brief), `{last_message}`. Extractors fail closed:
 any exit other than 0, a timeout, a refusal, a denial, unparseable output or a write to
 the author tree is INCONCLUSIVE. Windows: hook commands use `py -3` instead of `python3`.
 

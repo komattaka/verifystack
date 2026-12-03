@@ -15,11 +15,6 @@
   "extract": "claude-json",
   "stdin": "brief",
   "model_family": "claude",
-  "tiers": {
-    "light": {"model": "haiku", "effort": "low"},
-    "standard": {"model": "sonnet", "effort": "medium"},
-    "high": {"model": "opus", "effort": "high"}
-  },
   "timeout_seconds": 1800,
   "isolation": "worktree+tools-allowlist"
 }

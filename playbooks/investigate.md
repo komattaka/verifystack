@@ -4,7 +4,7 @@
 Debugging an unfamiliar bug, tracing why a component behaves a certain way, or auditing an assumption before planning changes.
 
 ## Roles
-- Primary: `fast_scan` (broad trace), `reasoning` (synthesis)
+- Primary: `researcher` (broad trace), `reasoning` (synthesis)
 
 ## Pre-Flight Lease
 - Read-only pass: no `Write Scope` edits allowed.

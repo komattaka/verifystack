@@ -1,29 +1,34 @@
 # Antigravity Harness Profile (Gemini-priority quota optimization)
+# Maps the abstract roles to Antigravity Plan/Execute phases and subagent tiers. Orchestrator mode
+# may decompose work natively; its planner reviewing its executor is never the verifier (D8).
+# Model names are aliases: set the ones your account offers.
 harness: antigravity
-notes: >
-  Maps abstract capability roles to Antigravity Plan/Execute phases and subagent tiers.
-  Playbooks reference role names only, keeping workflows portable across harnesses.
+orchestration: native
+
+tiers:  # ordered low -> high; names fixed by the kit
+  light: {model: gemini-flash, effort: low}
+  standard: {model: gemini-flash, effort: medium}
+  high: {model: gemini-pro, effort: high}
 
 roles:
   reasoning:
-    tier: planning_model
+    tier: high
     preferred_family: gemini-pro
-    usage: "Plan mode architecture, Stop Condition arbitration, complex tradeoffs"
+    usage: "Plan mode architecture, ladder step 3 intervention, complex tradeoffs"
   execution:
-    tier: execution_model
+    tier: standard
     preferred_family: gemini-flash-or-standard
     usage: "Targeted code edits, unit/E2E execution, hook/gate runs"
-  fast_scan:
-    tier: flash
+  researcher:
+    tier: light
     preferred_family: gemini-flash
     usage: "Read-only codebase survey, how-why, blast-radius scanning"
   verifier:
-    tier: independent_subagent
+    tier: required
     preferred_family: gemini-pro-or-distinct
     isolation: fresh_context_read_only
-    require_cross_vendor: false
-    decomposed_criteria_count: 5
-    usage: "Layer 2 LLM-as-a-Verifier across 5 orthogonal criteria in fresh context"
+    cross_family: false
+    usage: "Independent review in a fresh read-only context, tier computed per diff"
 
 parallelism:
   workspace_mode: share_or_worktree

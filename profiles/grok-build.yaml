@@ -1,28 +1,34 @@
 # Grok Build Harness Profile (formerly Cursor; `--profile cursor` is accepted as an alias)
+# Maps the abstract roles to Grok Build setups. Its native Explore subagent serves the researcher
+# role. cross_family is true: the verifier's model family must differ from the author's (R5).
+# Model names are `default` (the tool's model): pin one per tier here if you want to.
 harness: grok-build
-notes: >
-  Maps abstract capability roles cleanly for multi-model Grok Build setups.
+orchestration: native
+
+tiers:  # ordered low -> high; names fixed by the kit
+  light: {model: default, effort: low}
+  standard: {model: default, effort: medium}
+  high: {model: default, effort: high}
 
 roles:
   reasoning:
-    tier: frontier_reasoning
+    tier: high
     preferred_family: user_selected_reasoning_model
-    usage: "Design tradeoffs, interface contracts, arena arbitration"
+    usage: "Design tradeoffs, interface contracts, arena arbitration, ladder step 3 intervention"
   execution:
-    tier: coding_agent
+    tier: standard
     preferred_family: user_selected_coding_model
     usage: "Implementation, refactoring, test execution"
-  fast_scan:
-    tier: fast_explorer
+  researcher:
+    tier: light
     preferred_family: low_latency_model
-    usage: "Grep/trace workflows and fast dependency scanning"
+    usage: "Grep/trace workflows and fast dependency scanning (native Explore)"
   verifier:
-    tier: multi_model_panel
+    tier: required
     preferred_family: distinct_model_family_from_execution
     isolation: fresh_context_read_only
-    require_cross_vendor: true
-    decomposed_criteria_count: 5
-    usage: "Cross-model Layer 2 verification + /arena bake-offs when architectural forks arise"
+    cross_family: true
+    usage: "Cross-family independent review, tier computed per diff; /arena bake-offs at architectural forks"
 
 parallelism:
   workspace_mode: git_worktree

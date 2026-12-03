@@ -23,4 +23,4 @@ Final preparation, verification, cleanup, commit, and push for any completed tas
 - Both Layer 1 and Layer 2 gates PASS after the *final* edit; working tree clean of task leftovers; commit & push verified.
 
 ## Stop Conditions
-- Pre-commit, pre-push, or Quality Gate fails twice for the same root cause ([stop-after-two-failures.md](../principles/stop-after-two-failures.md)).
+- Pre-commit, pre-push, or Quality Gate keeps failing for the same root cause -> follow the ladder ([escalation-ladder.md](../principles/escalation-ladder.md)).

@@ -8,7 +8,7 @@ description: Impact-range analyzer and shared-hub detector that inspects callers
 > Protects [parallel-scope-lease.md](../../principles/parallel-scope-lease.md) during concurrent solo or team sessions.
 
 ## Role
-- `fast_scan`
+- `researcher`
 
 ## Procedure
 1. **Enumerate Candidate Files**: List files inside the proposed `Write Scope`.

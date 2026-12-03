@@ -9,8 +9,11 @@ summary), and reads its output with a fail-closed extractor. Only this path may 
 
     {"tool": "claude-code", "argv": ["claude", "-p", "--model", "{model}", ...],
      "extract": "claude-json", "stdin": "brief", "model_family": "claude",
-     "tiers": {"light": {"model": "haiku", "effort": "low"}, ...},
      "timeout_seconds": 1800, "isolation": "worktree+tools-allowlist"}
+
+The model and effort per tier come from the profile (``.verifystack/profile.yaml`` ``tiers``).
+A legacy ``tiers`` object in ``verdict.runner`` is honoured only without an installed profile;
+when both define a tier differently it is a configuration error.
 
 Placeholders in ``argv``: ``{worktree}``, ``{schema}`` (findings schema path),
 ``{schema_json}`` (its content), ``{model}``, ``{effort}``, ``{prompt}`` (the full brief
@@ -38,7 +41,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import findings, jsonschema_lite, patchid, review, verdict
+from . import findings, jsonschema_lite, patchid, profiles, review, verdict
 
 EXTRACTORS = ("raw", "claude-json", "codex-last-message", "agy-json", "grok-json")
 RUNNER_KEYS = ("tool", "argv", "extract", "stdin", "model_family", "tiers", "timeout_seconds", "isolation")
@@ -130,6 +133,15 @@ def load_runner(repo_root: Path) -> RunnerConfig:
     return parse_runner((data.get("verdict") or {}).get("runner"))
 
 
+def launch_tiers(repo_root: Path, rcfg: RunnerConfig) -> Dict[str, Dict[str, str]]:
+    """Model and effort per tier: the installed profile first, a legacy runner table only without one."""
+    try:
+        profile = profiles.load(repo_root)
+        return profiles.merge_tiers(profile.tiers if profile else None, rcfg.tiers)
+    except profiles.ProfileError as exc:
+        raise verdict.ConfigError(exc.message, exc.hint) from exc
+
+
 def render_argv(template: List[str], values: Dict[str, Optional[str]]) -> List[str]:
     """Substitute placeholders. A placeholder whose value is unknown is a config error."""
     out: List[str] = []
@@ -139,7 +151,7 @@ def render_argv(template: List[str], values: Dict[str, Optional[str]]) -> List[s
             name = match.group(1)
             value = values.get(name)
             if value is None:
-                raise _err(f"argv uses {{{name}}} but no value is configured (set verdict.runner.tiers)")
+                raise _err(f"argv uses {{{name}}} but no value is configured (set tiers in the profile, .verifystack/profile.yaml)")
             return value
 
         out.append(_PLACEHOLDER.sub(sub, token))
@@ -433,12 +445,13 @@ def run(
         vschema = findings.load_schema(findings.VERDICT_SCHEMA_FILE)
         stats = verdict.diff_stats(root, binding)
         required, reasons = verdict.required_tier(stats, cfg)
-        if tier is not None and not rcfg.tiers:
-            raise verdict.ConfigError("--tier needs verdict.runner.tiers (a model per tier)")
+        tiers = launch_tiers(root, rcfg)
+        if tier is not None and not tiers:
+            raise verdict.ConfigError("--tier needs tiers (a model per tier) in the profile, .verifystack/profile.yaml")
         launch_tier = tier or required
-        spec = rcfg.tiers.get(launch_tier) if rcfg.tiers else None
-        if rcfg.tiers and spec is None:
-            raise verdict.ConfigError(f"verdict.runner.tiers has no entry for tier {launch_tier!r}")
+        spec = tiers.get(launch_tier) if tiers else None
+        if tiers and spec is None:
+            raise verdict.ConfigError(f"the profile tiers have no entry for tier {launch_tier!r}")
         tm_text, tm_sha = review.read_threat_model(cwd, threat_model)
         commit = binding.head if binding.scope == "range" else binding.base_sha
         if not commit:

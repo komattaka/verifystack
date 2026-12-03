@@ -5,7 +5,7 @@ Multi-module features, shared hub contract edits (schemas, global types, API con
 
 ## Roles
 - Planning & Tradeoffs: `reasoning` (optionally [arena](../skills/arena/SKILL.md) when design forks diverge)
-- Impact Audit: `fast_scan`
+- Impact Audit: `researcher`
 - Implementation: `execution`
 - Independent Audit: `verifier`
 

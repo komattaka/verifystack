@@ -8,8 +8,8 @@
 
 **Runner** (verified against the Codex CLI reference, 2026-12-04): `codex exec`
 `--sandbox read-only`, `--ephemeral`, `--output-schema FILE`, `--output-last-message FILE`,
-`-C DIR`, prompt `-` from stdin. To pin a model per tier add `"-m", "{model}"` and a
-`tiers` object; `-c model_reasoning_effort="{effort}"` is unverified. Unverified risks,
+`-C DIR`, prompt `-` from stdin. To pin a model per tier add `"-m", "{model}"` and set a
+concrete `model` per tier in the profile `tiers`; `-c model_reasoning_effort="{effort}"` is unverified. Unverified risks,
 both fail closed: strict structured output may reject optional schema properties, and the
 read-only sandbox may block the temp directory `vs patch-id` needs (Windows sandbox: TODO).
 

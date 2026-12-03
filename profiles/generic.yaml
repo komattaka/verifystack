@@ -1,29 +1,33 @@
 # Generic Harness Profile (Tool- & Model-Agnostic)
+# Tool-agnostic role mapping for any AI coding agent or CLI harness. Playbooks reference abstract
+# roles only; bind concrete models inside your own environment (`default` = the tool's model).
 harness: generic
-notes: >
-  Tool-agnostic role mapping for any AI coding agent or CLI harness.
-  Playbooks reference abstract roles only; bind concrete models inside your own environment.
+orchestration: native
+
+tiers:  # ordered low -> high; names fixed by the kit
+  light: {model: default, effort: low}
+  standard: {model: default, effort: medium}
+  high: {model: default, effort: high}
 
 roles:
   reasoning:
-    tier: planning_and_arbitration
+    tier: high
     preferred_family: user_selected_reasoning_model
-    usage: "Architecture planning, multi-module contract design, Stop Condition arbitration"
+    usage: "Architecture planning, multi-module contract design, ladder step 3 intervention"
   execution:
-    tier: implementation_agent
+    tier: standard
     preferred_family: user_selected_coding_model
     usage: "Surgical diffs, unit/E2E execution, hook and quality gate runs"
-  fast_scan:
-    tier: fast_explorer
+  researcher:
+    tier: light
     preferred_family: user_selected_fast_model
     usage: "Read-only codebase survey, how-why tracing, blast-radius scanning"
   verifier:
-    tier: independent_reviewer
+    tier: required
     preferred_family: distinct_or_user_selected_verifier_model
     isolation: fresh_context_read_only
-    require_cross_vendor: false
-    decomposed_criteria_count: 5
-    usage: "Layer 2 LLM-as-a-Verifier across 5 orthogonal criteria in fresh context"
+    cross_family: false
+    usage: "Independent review in fresh context, tier computed per diff"
 
 parallelism:
   workspace_mode: git_worktree

@@ -1,28 +1,33 @@
 # Claude Code Harness Profile
+# Maps the abstract roles to Claude Code model aliases and subagent tools. Concrete models and
+# efforts live only here; playbooks and skills name roles and tiers.
 harness: claude-code
-notes: >
-  Maps abstract capability roles to Claude Code model aliases and subagent tools.
+orchestration: native
+
+tiers:  # ordered low -> high; names fixed by the kit
+  light: {model: haiku, effort: low}
+  standard: {model: sonnet, effort: medium}
+  high: {model: opus, effort: high}
 
 roles:
   reasoning:
-    tier: opus
+    tier: high
     preferred_family: claude-opus
-    usage: "Architecture planning, multi-module contract design, Stop Condition resolution"
+    usage: "Architecture planning, multi-module contract design, ladder step 3 intervention"
   execution:
-    tier: sonnet
+    tier: standard
     preferred_family: claude-sonnet
     usage: "Implementation, surgical diffs, local verification suites"
-  fast_scan:
-    tier: haiku
+  researcher:
+    tier: light
     preferred_family: claude-haiku
-    usage: "Parallel read-only codebase search and blast-radius indexing"
+    usage: "Read-only codebase search and blast-radius indexing (native Explore; pass templates/brief.md)"
   verifier:
-    tier: independent_subagent
+    tier: required
     preferred_family: claude-opus-or-sonnet
     isolation: fresh_context_read_only
-    require_cross_vendor: false
-    decomposed_criteria_count: 5
-    usage: "Layer 2 LLM-as-a-Verifier executed in an isolated review subagent"
+    cross_family: false
+    usage: "Independent review in an isolated verifier (vs review --runner), tier computed per diff"
 
 parallelism:
   workspace_mode: git_worktree

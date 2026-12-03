@@ -4,7 +4,7 @@
 De-duplicating logic, extracting shared helpers, decomposing oversized modules, or cleaning legacy code with **zero intended behavior change**.
 
 ## Roles
-- Survey: `fast_scan`
+- Survey: `researcher`
 - Execution: `execution`
 - Verification: `verifier`
 

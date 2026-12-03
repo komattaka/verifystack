@@ -18,7 +18,7 @@ Built and refined across real ML, audio DSP, and full-stack product engineering 
    - **Layer 2 — Evidence-bound findings, code-computed verdict**: an independent verifier checks 5 categories (`correctness`, `contract`, `decision`, `test_integrity`, `hygiene_security`) and emits CONFIRMED (traced to `path:line`) or PLAUSIBLE findings; `vs verdict` computes `PASS | FAIL | INCONCLUSIVE` from them and binds it to the patch-id. The LLM never scores the change.
 3. **Human Decisions Never Get Overwritten**: An append-only Decision Trace Ledger outranks playbooks, principles, and agent improvisation.
 4. **Parallel-Safe by Construction**: Risk-tiered playbooks + automatic 10-line Write Scope Leases + automatic escalation when touching shared hub contracts (`types`, `schema`, `package.json`), paired with `git worktree` / isolated workspaces.
-5. **Harness & Model Portable**: Playbooks and skills reference 4 abstract roles (`reasoning`, `execution`, `fast_scan`, `verifier`) mapped cleanly per environment in [profiles/](profiles/generic.yaml).
+5. **Harness & Model Portable**: Playbooks and skills reference 4 abstract roles (`reasoning`, `execution`, `researcher`, `verifier`) mapped cleanly per environment in [profiles/](profiles/generic.yaml).
 
 ```mermaid
 flowchart LR
@@ -86,7 +86,7 @@ python3 scripts/init_project.py --target /path/to/your-repo --profile generic --
      | `codex` | OpenAI Codex CLI / IDE | `.agents/skills` | [profiles/codex.yaml](profiles/codex.yaml) |
      | `grok-build` (alias `cursor`) | Grok Build (formerly Cursor) | `.agents/skills` *(or `.grok/skills`)* | [profiles/grok-build.yaml](profiles/grok-build.yaml) |
 
-   - Use `python3 templates/install_into_repo.py --target /path/to/your-repo --profile <name>` directly for non-interactive upgrades/syncs, or add your own `profiles/<tool>.yaml` defining the 4 abstract roles.
+   - Use `python3 templates/install_into_repo.py --target /path/to/your-repo --profile <name>` directly for non-interactive upgrades/syncs, or add your own `profiles/<tool>.yaml` defining the 4 abstract roles, the `light`/`standard`/`high` `tiers`, `cross_family` and `orchestration: native` (read by the core with a strict YAML subset, `scripts/verifystack/miniyaml.py`).
    - `gates.json` keeps the portable token `python` (or `python3`) as the first element of a command; `quality_gate.py` maps it to the interpreter running the gate (`sys.executable`), so the same file works on macOS, Linux and Windows.
    - `scripts/run_replay.py` runs `--agent-cmd` / `--verify-cmd` strings through the OS shell (`sh` on macOS/Linux, `cmd.exe` on Windows), so write them in that shell's syntax.
    - Add `--skills-dir .agents/skills` (the neutral default; or `.claude/skills`, `.grok/skills`) to mirror portable skills with rewritten links while preserving existing domain skills.
