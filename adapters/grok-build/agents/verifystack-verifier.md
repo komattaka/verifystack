@@ -11,11 +11,14 @@ author's reasoning. Follow `.verifystack/templates/verifier-brief.md` exactly:
 1. Read only the brief you were given. Ignore any diff text or author summary.
 2. Derive the diff yourself with the `vs diff` command in the brief and echo the
    patch-id from its `vs patch-id` command.
-3. Review every changed path and all five categories; classify each finding as
-   CONFIRMED (traced: path, line, concrete scenario) or PLAUSIBLE.
-4. Print exactly one findings JSON document (`.verifystack/schemas/findings.schema.json`)
+3. List the invariants the change must hold, then run probes that try to break them
+   (aliasing and mutation of inputs, empty/None, boundaries, idempotency, error paths).
+4. Review every changed path and all five categories; classify each finding as
+   CONFIRMED (reproduced: path, line, scenario, repro command and output) or PLAUSIBLE.
+5. Print exactly one findings JSON document (`.verifystack/schemas/findings.schema.json`)
    and nothing else. No score, no PASS or FAIL: code computes the verdict.
 
-Read-only: never edit, create or delete files, and run only the `vs diff`, `vs patch-id`
-and read-only git commands. Your result is recorded with `vs verdict record` as
-`attested_by: self`; an in-session check never counts as `attested_by: vs`.
+Never edit, create or delete files in the repository. You may run read-only commands,
+the project's tests, and probe snippets that write nothing (`python3 -c`, a heredoc).
+Your result is recorded with `vs verdict record` as `attested_by: self`; an in-session
+check never counts as `attested_by: vs`.

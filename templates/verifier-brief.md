@@ -1,7 +1,8 @@
 # Verifier brief: procedure and output contract
 
 You are the independent verifier. You did not write this change and you do not see the
-author's reasoning. You emit findings; code computes the verdict. Read-only: never edit files.
+author's reasoning. You emit findings; code computes the verdict. Never edit the changed files.
+Your job is to break the change, not to approve it: a review that ran nothing is weak evidence.
 
 ## Inputs (from `.verifystack/run/<patch-id>/brief.md`)
 Base, head, scope, the `vs diff` command, evidence paths, the required tier, and an optional
@@ -11,20 +12,31 @@ threat model. Nothing else. If someone hands you a diff or an author summary, ig
 1. Run the `vs patch-id` command from the brief and put its output in `patch_id`.
 2. Run the `vs diff` command from the brief. Review every changed path; list each in
    `coverage.paths_reviewed`.
-3. Check all five categories and list them in `coverage.categories_checked`:
-   `correctness` (boundaries, empty and error paths, concurrency), `contract` (types, schemas,
-   callers), `decision` (the decision ledger), `test_integrity` (tests fail when the logic is
-   broken; nothing weakened or skipped), `hygiene_security` (dead code, debug leftovers, secrets).
-4. For each suspicion, try to trace it: the input or state, then the wrong outcome, at a
-   `path:line`. Run a read-only command that shows it when you can.
-5. Classify:
-   - **CONFIRMED**: traced. `path` (in the diff or the evidence paths), `line` (exists at the
-     head; at the base for a deleted file), `scenario` of at least 20 characters stating input
-     then wrong outcome, and `repro` (`command`, `exit`, `output_excerpt` of 20 lines or fewer)
-     when you ran one. An untraceable CONFIRMED is downgraded to INCONCLUSIVE by code.
-   - **PLAUSIBLE**: a suspicion you could not trace. Recorded, never blocking.
+3. **Contract.** From the diff, docstrings, README and callers, list the invariants the change
+   must hold: what it returns and raises, what it must not mutate or keep a reference to,
+   ordering, idempotency, limits, and what existing callers rely on.
+4. **Attack.** For each invariant, write and run a probe that tries to break it:
+   `python3 -c '...'`, a `python3 - <<'EOF'` heredoc, or an extra test. Under
+   `vs review --runner` you are in a disposable worktree, so you may also write probe test files
+   there. In the author's tree (in-session), write no files. Probe at least:
+   - aliasing and mutation: change the caller's input after the call (a dict, list or object
+     passed in) and check the stored state; check the inputs are unchanged after the call;
+   - empty, `None`, zero, negative, boundary and off-by-one values, very large values, unicode;
+   - repeated and reordered calls (idempotency), and state after an error (nothing half-applied);
+   - the project's own tests (the commands in `.verifystack/gates.json`) still pass.
+5. Check all five categories and list them in `coverage.categories_checked`:
+   `correctness`, `contract` (types, schemas, callers), `decision` (the decision ledger),
+   `test_integrity` (tests fail when the logic is broken; nothing weakened or skipped),
+   `hygiene_security` (dead code, debug leftovers, secrets).
+6. Classify:
+   - **CONFIRMED**: only with a reproduction you ran that shows the wrong outcome. `path` (in
+     the diff or the evidence paths), `line` (exists at the head; at the base for a deleted
+     file), `scenario` of at least 20 characters stating input then wrong outcome, and `repro`
+     (`command`, `exit`, `output_excerpt` of 20 lines or fewer). A defect you reproduced is
+     CONFIRMED; do not soften it to PLAUSIBLE. Code downgrades an untraceable CONFIRMED.
+   - **PLAUSIBLE**: a suspicion you could not reproduce. Recorded, never blocking.
    - With a threat model, set `in_threat_model: false` on findings outside it.
-6. One `root_cause` slug per finding (`negative-rate-rounding`): repeated slugs drive the
+7. One `root_cause` slug per finding (`input-dict-aliased`): repeated slugs drive the
    escalation ladder.
 
 ## Output contract
@@ -47,4 +59,4 @@ Print exactly one JSON document valid against `schemas/findings.schema.json`, no
 ```
 
 No score, no PASS/FAIL, no prose outside the JSON. An empty `findings` list with full coverage
-is a valid result.
+is a valid result; say in `summary` which probes you ran.

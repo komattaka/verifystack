@@ -25,8 +25,10 @@ description: Use before shipping any change. Runs the Layer 1 gate, has an indep
    in a disposable worktree and records the verdict as `attested_by: vs`, which the `high` tier requires
    ([independent-verifier.md](../../principles/independent-verifier.md)). Otherwise give an in-session
    verifier (`verifystack-verifier`) only the brief. It follows
-   [verifier-brief.md](../../templates/verifier-brief.md), derives the diff itself, echoes the
-   patch-id it computed, and returns one findings JSON document
+   [verifier-brief.md](../../templates/verifier-brief.md): it derives the diff itself, echoes the
+   patch-id it computed, lists the invariants the change must hold, and runs probes that try to
+   break them (aliasing and mutation of inputs, empty/None, boundaries, idempotency, error
+   paths). It returns one findings JSON document
    ([findings.schema.json](../../schemas/findings.schema.json)). There is no small-change skip:
    a small change gets a cheaper verifier tier, never no verifier.
 4. **Verdict.** For the in-session path, `vs verdict record --from findings.json --author-tool T --author-model M --author-tier TIER`
@@ -34,8 +36,8 @@ description: Use before shipping any change. Runs the Layer 1 gate, has an indep
    `attested_by: self`. `vs verdict check` exits 0 only for a valid PASS on the current patch-id.
 
 ## How code decides
-- A finding is **CONFIRMED** (traced: `path`, `line`, a concrete `scenario` of 20+ characters,
-  ideally a `repro`) or **PLAUSIBLE** (a suspicion, recorded, never blocking).
+- A finding is **CONFIRMED** (reproduced: `path`, `line`, a concrete `scenario` of 20+ characters,
+  and the `repro` command, exit and output) or **PLAUSIBLE** (a suspicion, recorded, never blocking).
 - A CONFIRMED finding whose path is outside the diff and the evidence paths, whose line does not
   exist, or whose scenario is too short becomes **INCONCLUSIVE** with a `downgrade_reason`.
 - Worst case wins, `FAIL > INCONCLUSIVE > PASS`: a failed Layer 1 or any CONFIRMED finding is FAIL;
