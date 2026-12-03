@@ -3,7 +3,8 @@
 Non-destructive installer for absorbing verifystack's generic layer into a project.
 
 Copies the generic workflow layer (`AGENTS.md`, `profiles/`, `principles/`, `playbooks/`,
-`skills/`, `templates/`, and selected harness `profile.yaml`) into `<target>/.verifystack/`,
+`skills/`, `templates/`, and selected harness `profile.yaml`) plus the portable core
+(`scripts/vs.py` and the `scripts/verifystack/` package) into `<target>/.verifystack/`,
 preserving all internal relative Markdown links. Optionally syncs portable skills into
 an agent discovery folder (e.g. `.agents/skills` or `.claude/skills`) with rewritten
 relative links while keeping existing domain skills untouched.
@@ -19,7 +20,8 @@ import sys
 from pathlib import Path
 
 MANAGED_DIRS = ("profiles", "principles", "playbooks", "skills", "templates")
-HELPER_SCRIPTS = ("preflight.py", "run_replay.py")
+HELPER_SCRIPTS = ("preflight.py", "run_replay.py", "vs.py")
+CORE_PACKAGE = "verifystack"  # scripts/verifystack/ -> .verifystack/scripts/verifystack/
 EXISTING_GATE_CANDIDATES = (
     "services/eval/scripts/quality_gate.py",
     "scripts/quality_gate.py",
@@ -118,6 +120,14 @@ def install_into_repo(
         src_script = kit_root / "scripts" / script_name
         if src_script.is_file():
             record_copy(src_script, vs_dir / "scripts" / script_name)
+
+    # Portable core package used by scripts/vs.py (design v0.5 §2).
+    core_src = kit_root / "scripts" / CORE_PACKAGE
+    if core_src.is_dir():
+        for item in sorted(core_src.rglob("*.py")):
+            if _should_skip_copy(item):
+                continue
+            record_copy(item, vs_dir / "scripts" / CORE_PACKAGE / item.relative_to(core_src))
 
     # Optionally mirror generic skills into agent discovery dir (e.g. .agents/skills)
     if skills_dir:

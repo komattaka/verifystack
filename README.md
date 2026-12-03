@@ -47,6 +47,7 @@ flowchart LR
 | [templates/](templates/onboarding-prompt.md) | Ready-to-adopt Gate, Onboarding, Eval & Ledger templates | `onboarding-prompt.md`, `eval-benchmark.template.md`, `decision-ledger.md`, `action-trace.template.md`, `quality_gate`, non-destructive installer |
 | [scripts/init_project.py](scripts/init_project.py) | Harness-agnostic project onboarding CLI | Auto-detects stack/commands/hubs & emits tailored onboarding brief |
 | [scripts/validate_kit.py](scripts/validate_kit.py) | Self-integrity validator (zero third-party deps) | Checks line budget, broken links, profile parity, zero leaked model IDs |
+| [scripts/vs.py](scripts/vs.py) | v0.5 portable core (in progress; installed to `.verifystack/scripts/`) | `vs patch-id [--base REF \| --staged] [--json]`, `vs diff`: the pinned, config-independent diff and its `git patch-id --verbatim` (exit 3 = cannot bind) |
 
 ---
 

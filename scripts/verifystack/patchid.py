@@ -1,0 +1,409 @@
+"""Patch-id binding: the code state a verdict covers (design v0.5 §3.2).
+
+The patch-id is ``git patch-id --verbatim`` over one pinned diff. To make the id
+independent of the user's git configuration, the diff and the patch-id run in a
+throw-away bare repository that borrows the real object database through
+``objects/info/alternates``. That repository has no system, global, or local config,
+no attributes, no hooks, no worktree, and every ``GIT_*`` environment variable is
+removed. The real repository is used only to resolve commits and trees
+(``rev-parse``, ``merge-base``, ``write-tree``). git is never invoked through a shell.
+
+Any failure to bind raises :class:`PatchIdError` (status INCONCLUSIVE, exit 3); a
+binding is never guessed.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
+
+EMPTY = "empty"
+EXIT_CONFIG = 3
+VERDICT_EXCLUDE = ":(exclude).verifystack/verdicts/**"
+GATES_RELPATH = Path(".verifystack") / "gates.json"
+BASE_ENV = "VERIFYSTACK_BASE"
+
+# Pinned exactly as in design §3.2, plus pins for every remaining knob that changes
+# the diff text (the isolated repository has no config, so these are belt and braces).
+_PINNED_CONFIG = (
+    "core.quotePath=false",
+    "color.ui=never",
+    "color.diff=never",
+    "diff.noprefix=false",
+    "diff.mnemonicPrefix=false",
+    "diff.relative=false",
+    "diff.suppressBlankEmpty=false",
+    "diff.indentHeuristic=true",
+    "diff.submodule=short",
+    "diff.ignoreSubmodules=none",
+)
+_PINNED_DIFF_ARGS = (
+    "diff",
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-renames",
+    "--full-index",
+    "--binary",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    "--diff-algorithm=myers",
+    "--indent-heuristic",
+    "--submodule=short",
+    "--ignore-submodules=none",
+    "-U3",
+    "--inter-hunk-context=0",
+)
+_HEX_ID = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
+_ZERO_SHA = re.compile(r"^0+$")
+
+
+class PatchIdError(Exception):
+    """The code state could not be bound. Never a pass: INCONCLUSIVE, exit 3."""
+
+    status = "INCONCLUSIVE"
+    exit_code = EXIT_CONFIG
+
+    def __init__(self, message: str, hint: str = "") -> None:
+        super().__init__(message)
+        self.message = message
+        self.hint = hint
+
+
+@dataclass
+class Binding:
+    scope: str  # "range" | "staged"
+    base_ref: str
+    base_sha: Optional[str]  # None for the staged scope on an unborn branch
+    head: Optional[str]  # head commit (range); None for the staged scope
+    base_tree: str
+    head_tree: str
+    patch_id: str = ""
+
+    def as_json(self) -> Dict[str, object]:
+        data = asdict(self)
+        return {
+            "patch_id": data["patch_id"],
+            "scope": data["scope"],
+            "base": {"ref": data["base_ref"], "sha": data["base_sha"]},
+            "head": data["head"],
+            "base_tree": data["base_tree"],
+            "head_tree": data["head_tree"],
+        }
+
+
+# --------------------------------------------------------------------------- real repo
+
+
+def _run(args: Sequence[str], cwd: Path, env: Dict[str, str], stdin: bytes = b"") -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(
+            list(args),
+            cwd=str(cwd),
+            env=env,
+            input=stdin,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+    except OSError as exc:  # git missing or not executable
+        raise PatchIdError(f"cannot run git: {exc}", "install git and put it on PATH") from exc
+
+
+def _real_env() -> Dict[str, str]:
+    env = dict(os.environ)
+    # Bind to the stored objects, never to `git replace` substitutes.
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
+def _git_real(cwd: Path, *args: str) -> Tuple[int, str, str]:
+    proc = _run(["git", *args], cwd, _real_env())
+    return (
+        proc.returncode,
+        proc.stdout.decode("utf-8", "replace").strip(),
+        proc.stderr.decode("utf-8", "replace").strip(),
+    )
+
+
+def _check_ref_text(ref: str, source: str) -> None:
+    if not ref or ref.startswith("-") or any(c in ref for c in "\0\r\n"):
+        raise PatchIdError(f"invalid base ref from {source}: {ref!r}")
+
+
+def _rev(cwd: Path, spec: str) -> Optional[str]:
+    rc, out, _ = _git_real(cwd, "rev-parse", "--verify", "--quiet", spec)
+    return out if rc == 0 and out else None
+
+
+def repo_toplevel(cwd: Path) -> Path:
+    rc, out, err = _git_real(cwd, "rev-parse", "--show-toplevel")
+    if rc != 0 or not out:
+        raise PatchIdError(f"not inside a git working tree: {err or cwd}", "run from inside the repository")
+    return Path(out)
+
+
+def _gates_base(toplevel: Path) -> Optional[str]:
+    path = toplevel / GATES_RELPATH
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise PatchIdError(f"{GATES_RELPATH.as_posix()} is not valid JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise PatchIdError(f"{GATES_RELPATH.as_posix()} must be a JSON object")
+    verdict = data.get("verdict")
+    if verdict is None:
+        return None
+    if not isinstance(verdict, dict):
+        raise PatchIdError(f"{GATES_RELPATH.as_posix()}: 'verdict' must be an object")
+    base = verdict.get("base")
+    if base is None:
+        return None
+    if not isinstance(base, str) or not base.strip():
+        raise PatchIdError(f"{GATES_RELPATH.as_posix()}: 'verdict.base' must be a non-empty string")
+    return base.strip()
+
+
+def resolve_base_ref(
+    cwd: Path,
+    head: str = "HEAD",
+    base: Optional[str] = None,
+    push_remote_sha: Optional[str] = None,
+) -> Tuple[str, str]:
+    """Return ``(ref, commit_sha)`` of the base ref, in the §3.2 resolution order.
+
+    An explicitly configured base (``--base``, ``VERIFYSTACK_BASE``, ``gates.json
+    verdict.base``, a non-zero pre-push remote SHA) that does not resolve is an error;
+    it never falls through to a guessed base.
+    """
+    toplevel = repo_toplevel(cwd)
+    explicit: List[Tuple[str, Optional[str]]] = [
+        ("--base", base),
+        (BASE_ENV, os.environ.get(BASE_ENV) or None),
+        (f"{GATES_RELPATH.as_posix()} verdict.base", _gates_base(toplevel)),
+    ]
+    if push_remote_sha and not _ZERO_SHA.match(push_remote_sha):
+        explicit.append(("pre-push remote SHA", push_remote_sha))
+    for source, ref in explicit:
+        if ref is None:
+            continue
+        _check_ref_text(ref, source)
+        sha = _rev(cwd, f"{ref}^{{commit}}")
+        if not sha:
+            raise PatchIdError(
+                f"base ref {ref!r} from {source} does not resolve to a commit",
+                "fetch it (git fetch) or pass a different --base",
+            )
+        return ref, sha
+
+    fallbacks: List[str] = []
+    if head == "HEAD":
+        fallbacks.append("@{upstream}")
+    fallbacks.append("origin/HEAD")
+    for ref in fallbacks:
+        sha = _rev(cwd, f"{ref}^{{commit}}")
+        if sha:
+            rc, name, _ = _git_real(cwd, "rev-parse", "--abbrev-ref", ref)
+            return (name if rc == 0 and name else ref), sha
+
+    raise PatchIdError(
+        "no base ref resolved (tried --base, VERIFYSTACK_BASE, gates.json verdict.base, @{upstream}, origin/HEAD)",
+        "pass --base <ref>, set VERIFYSTACK_BASE or gates.json verdict.base, set an upstream, "
+        "or use --staged for a repo with no remote",
+    )
+
+
+def resolve_binding(
+    cwd: Path,
+    staged: bool = False,
+    base: Optional[str] = None,
+    head: str = "HEAD",
+    push_remote_sha: Optional[str] = None,
+) -> Binding:
+    """Resolve the base and head trees for the range or staged scope (no patch-id yet)."""
+    cwd = Path(cwd)
+    if staged:
+        if base is not None:
+            raise PatchIdError("--staged and --base are mutually exclusive")
+        repo_toplevel(cwd)
+        rc, index_tree, err = _git_real(cwd, "write-tree")
+        if rc != 0 or not index_tree:
+            raise PatchIdError(f"cannot read the index as a tree: {err}", "resolve unmerged paths first")
+        head_sha = _rev(cwd, "HEAD^{commit}")
+        base_tree = _rev(cwd, f"{head_sha}^{{tree}}") if head_sha else None
+        if head_sha and not base_tree:
+            raise PatchIdError("cannot resolve the HEAD tree")
+        return Binding(
+            scope="staged",
+            base_ref="HEAD",
+            base_sha=head_sha,
+            head=None,
+            base_tree=base_tree or "",  # "" = empty tree, filled in by compute()
+            head_tree=index_tree,
+        )
+
+    _check_ref_text(head, "head")
+    head_sha = _rev(cwd, f"{head}^{{commit}}")
+    if not head_sha:
+        raise PatchIdError(f"head {head!r} does not resolve to a commit", "make a commit first, or use --staged")
+    base_ref, base_ref_sha = resolve_base_ref(cwd, head=head, base=base, push_remote_sha=push_remote_sha)
+    rc, merge_base, err = _git_real(cwd, "merge-base", head_sha, base_ref_sha)
+    if rc != 0 or not merge_base:
+        raise PatchIdError(
+            f"no merge-base between {head!r} and base {base_ref!r}: {err or 'unrelated histories'}",
+            "pass a --base that shares history with the head",
+        )
+    base_tree = _rev(cwd, f"{merge_base}^{{tree}}")
+    head_tree = _rev(cwd, f"{head_sha}^{{tree}}")
+    if not base_tree or not head_tree:
+        raise PatchIdError("cannot resolve the base or head tree")
+    return Binding(
+        scope="range",
+        base_ref=base_ref,
+        base_sha=merge_base,
+        head=head_sha,
+        base_tree=base_tree,
+        head_tree=head_tree,
+    )
+
+
+# ----------------------------------------------------------------------- isolated git
+
+
+class _IsolatedGit:
+    """A config-free bare repository that reads the real repository's objects."""
+
+    def __init__(self, cwd: Path) -> None:
+        self._cwd = cwd
+        self._tmp = Path(tempfile.mkdtemp(prefix="verifystack-patchid-"))
+        try:
+            self._setup()
+        except BaseException:
+            self.close()
+            raise
+
+    def _setup(self) -> None:
+        rc, objects, err = _git_real(self._cwd, "rev-parse", "--git-path", "objects")
+        if rc != 0 or not objects:
+            raise PatchIdError(f"cannot locate the object database: {err}")
+        object_dirs = [(self._cwd / objects).resolve()]
+        for extra in os.environ.get("GIT_ALTERNATE_OBJECT_DIRECTORIES", "").split(os.pathsep):
+            if extra:
+                object_dirs.append(Path(extra).resolve())
+        rc, fmt, _ = _git_real(self._cwd, "rev-parse", "--show-object-format")
+        object_format = fmt if rc == 0 and fmt in ("sha1", "sha256") else "sha1"
+
+        home = self._tmp / "home"
+        (home / ".config").mkdir(parents=True)
+        template = self._tmp / "template"
+        template.mkdir()
+        empty = self._tmp / "empty"
+        empty.write_bytes(b"")
+        self._empty_file = empty
+        self._repo = self._tmp / "iso.git"
+
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+        env.update(
+            {
+                "HOME": str(home),
+                "XDG_CONFIG_HOME": str(home / ".config"),
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": str(empty),
+                "GIT_ATTR_NOSYSTEM": "1",
+                "GIT_TERMINAL_PROMPT": "0",
+                "GIT_NO_REPLACE_OBJECTS": "1",
+                "LC_ALL": "C",
+            }
+        )
+        self._env = env
+        init = ["git", "init", "--quiet", "--bare", f"--template={template}"]
+        if object_format != "sha1":
+            init.append(f"--object-format={object_format}")
+        init.append(str(self._repo))
+        proc = _run(init, self._tmp, env)
+        if proc.returncode != 0:
+            raise PatchIdError(f"cannot create the isolated repository: {proc.stderr.decode('utf-8', 'replace')}")
+        alternates = "".join(p.as_posix() + "\n" for p in object_dirs)
+        (self._repo / "objects" / "info").mkdir(parents=True, exist_ok=True)
+        (self._repo / "objects" / "info" / "alternates").write_bytes(alternates.encode("utf-8"))
+        self._env["GIT_DIR"] = str(self._repo)
+
+    def run(self, args: Sequence[str], stdin: bytes = b"") -> subprocess.CompletedProcess:
+        pins: List[str] = []
+        for item in _PINNED_CONFIG:
+            pins += ["-c", item]
+        pins += ["-c", f"core.attributesFile={self._empty_file}"]
+        return _run(["git", *pins, *args], self._tmp, self._env, stdin)
+
+    def close(self) -> None:
+        shutil.rmtree(str(self._tmp), ignore_errors=True)
+
+    def __enter__(self) -> "_IsolatedGit":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+
+def _probe_verbatim(iso: _IsolatedGit) -> None:
+    proc = iso.run(["patch-id", "--verbatim"], b"")
+    if proc.returncode != 0:
+        raise PatchIdError(
+            "this git does not support `git patch-id --verbatim`",
+            "upgrade git; verifystack never falls back to a whitespace-insensitive id",
+        )
+
+
+def _empty_tree(iso: _IsolatedGit) -> str:
+    proc = iso.run(["hash-object", "-t", "tree", "--stdin"], b"")
+    out = proc.stdout.decode("ascii", "replace").strip()
+    if proc.returncode != 0 or not _HEX_ID.match(out):
+        raise PatchIdError("cannot compute the empty tree id")
+    return out
+
+
+def _pinned_diff(iso: _IsolatedGit, binding: Binding) -> bytes:
+    if not binding.base_tree:
+        binding.base_tree = _empty_tree(iso)
+    proc = iso.run([*_PINNED_DIFF_ARGS, binding.base_tree, binding.head_tree, "--", ".", VERDICT_EXCLUDE])
+    if proc.returncode != 0:
+        raise PatchIdError(f"git diff failed: {proc.stderr.decode('utf-8', 'replace').strip()}")
+    return proc.stdout
+
+
+def _patch_id(iso: _IsolatedGit, diff: bytes) -> str:
+    if not diff.strip():
+        return EMPTY
+    proc = iso.run(["patch-id", "--verbatim"], diff)
+    fields = proc.stdout.decode("ascii", "replace").split()
+    if proc.returncode != 0 or not fields or not _HEX_ID.match(fields[0]):
+        # A non-empty diff must never collapse to "empty" (that would pass the hook).
+        raise PatchIdError("git patch-id produced no id for a non-empty diff", "upgrade git")
+    return fields[0]
+
+
+def compute(
+    cwd: Path,
+    staged: bool = False,
+    base: Optional[str] = None,
+    head: str = "HEAD",
+    push_remote_sha: Optional[str] = None,
+) -> Tuple[Binding, bytes]:
+    """Resolve the binding and return it with its patch-id set, plus the pinned diff."""
+    cwd = Path(cwd)
+    binding = resolve_binding(cwd, staged=staged, base=base, head=head, push_remote_sha=push_remote_sha)
+    with _IsolatedGit(cwd) as iso:
+        _probe_verbatim(iso)
+        diff = _pinned_diff(iso, binding)
+        binding.patch_id = _patch_id(iso, diff)
+    return binding, diff
