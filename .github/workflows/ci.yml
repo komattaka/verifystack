@@ -14,7 +14,9 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
         python-version: ["3.11", "3.12"]
         include:
-          - os: ubuntu-latest
+          # 3.9 = Apple's stock /usr/bin/python3 on macOS. ubuntu-latest (26.04)
+          # has no 3.9 build in actions/python-versions, so pin an older image.
+          - os: ubuntu-22.04
             python-version: "3.9"
 
     steps:
