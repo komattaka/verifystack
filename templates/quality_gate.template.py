@@ -167,13 +167,14 @@ _NO_MODULE = re.compile(r"^.*No module named .*$", re.MULTILINE)
 
 
 def _test_runner_kind(cmd: list[str]) -> str | None:
-    """Return 'unittest' or 'pytest' when cmd is a recognised Python test runner, else None."""
-    exe = Path(cmd[0]).name.lower()
-    if exe in ("pytest", "pytest.exe", "py.test"):
-        return "pytest"
-    if re.fullmatch(r"python(?:3(?:\.\d+)?)?(?:\.exe)?", exe) and len(cmd) >= 3 and cmd[1] == "-m":
-        if cmd[2] in ("unittest", "pytest"):
-            return cmd[2]
+    """Return 'unittest' or 'pytest' when any argv token names a recognised Python test runner, else None."""
+    for token in cmd:
+        name = re.split(r"[\\/]", str(token))[-1].lower()
+        name = re.sub(r"\.(?:exe|cmd|bat)$", "", name)
+        if name in ("pytest", "py.test"):
+            return "pytest"
+    if any(str(token) == "unittest" for token in cmd):
+        return "unittest"
     return None
 
 
@@ -199,6 +200,19 @@ def _normalize_gate_entry(entry: object) -> tuple[list[str], bool] | None:
     return [str(part) for part in entry], allow_zero
 
 
+def _describe_malformed(entry: object) -> str:
+    if isinstance(entry, dict):
+        cmd = entry.get("command")
+        if cmd is None:
+            return f"dict has no 'command' key (keys: {sorted(map(str, entry))})"
+        if not isinstance(cmd, list):
+            return f"'command' must be a list, got {type(cmd).__name__}"
+        return "'command' list is empty"
+    if isinstance(entry, list):
+        return "command list is empty"
+    return f"entry must be a command list or a dict with a 'command' list, got {type(entry).__name__}"
+
+
 def check_configured_commands(repo_root: Path, static_only: bool) -> list[CheckResult]:
     cfg_path = repo_root / ".verifystack" / "gates.json"
     if static_only or not cfg_path.is_file():
@@ -208,6 +222,16 @@ def check_configured_commands(repo_root: Path, static_only: bool) -> list[CheckR
     for idx, raw_entry in enumerate(data.get("quality_gate_commands", [])):
         normalized = _normalize_gate_entry(raw_entry)
         if normalized is None:
+            results.append(
+                CheckResult(
+                    name=f"gate_cmd_{idx + 1}",
+                    score=0.0,
+                    max_score=20.0,
+                    hard=True,
+                    passed=False,
+                    detail=f"quality_gate_commands[{idx}] malformed: {_describe_malformed(raw_entry)}",
+                )
+            )
             continue
         cmd, allow_zero_tests = normalized
         resolved_cmd = _resolve_command(cmd)
@@ -240,6 +264,8 @@ def check_configured_commands(repo_root: Path, static_only: bool) -> list[CheckR
             missing = _NO_MODULE.search(output)
             if missing and proc.returncode != 0:
                 extra += f"; {missing.group(0).strip()} (install the project's test dependencies into the interpreter that runs the gate)"
+        else:
+            extra = "; zero-test guard not applied (unrecognised runner)"
         results.append(
             CheckResult(
                 name=f"gate_cmd_{idx + 1}",

@@ -560,6 +560,39 @@ class VerifyStackTests(unittest.TestCase):
             finally:
                 os.environ["PATH"] = old_path
 
+    def test_test_runner_kind_scans_argv_tokens(self) -> None:
+        kind = quality_gate_mod._test_runner_kind
+        for cmd in (
+            ["py", "-3", "-m", "pytest"],
+            ["python", "-W", "error", "-m", "pytest"],
+            ["uv", "run", "pytest"],
+            ["poetry", "run", "pytest"],
+            ["pytest.cmd", "-q"],
+            ["C:\\Scripts\\pytest.exe"],
+        ):
+            self.assertEqual(kind(cmd), "pytest", cmd)
+        for cmd in (["python", "-u", "-m", "unittest"], ["python", "-m", "coverage", "run", "-m", "unittest", "discover"]):
+            self.assertEqual(kind(cmd), "unittest", cmd)
+        self.assertIsNone(kind(["ruff", "check", "."]))
+
+    def test_quality_gate_notes_unrecognised_runner(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._gate_repo(tmp, [["python", "-c", "pass"]])
+            ok, _, checks = quality_gate_mod.evaluate_gate(repo, static_only=False)
+            gate = next(c for c in checks if c.name == "gate_cmd_1")
+            self.assertTrue(gate.passed)
+            self.assertIn("zero-test guard not applied (unrecognised runner)", gate.detail)
+
+    def test_quality_gate_fails_malformed_entries(self) -> None:
+        for bad in ({"comand": ["python", "-c", "pass"]}, [], "python -c pass", {"command": []}, {"command": "x"}):
+            with tempfile.TemporaryDirectory() as tmp:
+                repo = self._gate_repo(tmp, [["python", "-c", "pass"], bad])
+                ok, _, checks = quality_gate_mod.evaluate_gate(repo, static_only=False)
+                self.assertFalse(ok, bad)
+                gate = next(c for c in checks if c.name == "gate_cmd_2")
+                self.assertFalse(gate.passed)
+                self.assertIn("quality_gate_commands[1] malformed", gate.detail)
+
     def test_quality_gate_surfaces_missing_runner_module_and_leaves_non_test_gates_unchanged(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = self._gate_repo(
