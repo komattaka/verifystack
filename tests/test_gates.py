@@ -1,0 +1,324 @@
+#!/usr/bin/env python3
+"""S2 two-tier Layer 1: tiers, changed_glob, PASS/FAIL model, per-worktree lock, clean tree, layer1.json."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from typing import List, Optional, Tuple
+from unittest import mock
+
+KIT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(KIT_ROOT / "scripts"))
+
+from verifystack import gates  # noqa: E402
+
+VS = KIT_ROOT / "scripts" / "vs.py"
+LEDGER = KIT_ROOT / "templates" / "decision-ledger.md"
+PY = "python"  # the portable token the gate must resolve to the running interpreter
+
+
+class GateCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.mkdtemp(prefix="vs-s2-")
+        self.addCleanup(shutil.rmtree, self._tmp, True)
+        self.root = Path(self._tmp)
+        home = self.root / "home"
+        home.mkdir()
+        gitconfig = home / ".gitconfig"
+        gitconfig.write_bytes(
+            b"[user]\n\tname = CI\n\temail = ci@example.com\n"
+            b"[commit]\n\tgpgsign = false\n[core]\n\tautocrlf = false\n[init]\n\tdefaultBranch = main\n"
+        )
+        self.env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+        self.env.update(
+            {
+                "HOME": str(home),
+                "XDG_CONFIG_HOME": str(home / ".config"),
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": str(gitconfig),
+                "GIT_TERMINAL_PROMPT": "0",
+            }
+        )
+        patcher = mock.patch.dict(os.environ, self.env, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    # ---- helpers
+
+    def git(self, cwd: Path, *args: str) -> str:
+        proc = subprocess.run(["git", *args], cwd=str(cwd), env=self.env, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, f"git {args}: {proc.stderr}")
+        return proc.stdout.strip()
+
+    def make_repo(self, config: Optional[dict] = None, name: str = "repo") -> Path:
+        repo = self.root / name
+        (repo / "docs" / "decisions").mkdir(parents=True)
+        shutil.copy2(LEDGER, repo / "docs" / "decisions" / "decision-ledger.md")
+        (repo / ".verifystack").mkdir()
+        (repo / ".verifystack" / "gates.json").write_text(json.dumps(config or {}), encoding="utf-8")
+        (repo / ".gitignore").write_text("__pycache__/\n.verifystack/run/\n", encoding="utf-8")
+        self.git(repo, "init", "-q")
+        self.git(repo, "add", ".")
+        self.git(repo, "commit", "-q", "-m", "base")
+        return repo
+
+    def commit_file(self, repo: Path, rel: str, text: str, msg: str = "change") -> None:
+        path = repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        self.git(repo, "add", rel)
+        self.git(repo, "commit", "-q", "-m", msg)
+
+    def vs(self, repo: Path, *args: str) -> Tuple[int, str, str]:
+        proc = subprocess.run(
+            [sys.executable, str(VS), *args], cwd=str(repo), env=self.env, capture_output=True, text=True
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+
+    def set_config(self, repo: Path, config: dict, commit: bool = True) -> None:
+        (repo / ".verifystack" / "gates.json").write_text(json.dumps(config), encoding="utf-8")
+        if commit:
+            self.git(repo, "add", ".verifystack/gates.json")
+            self.git(repo, "commit", "-q", "-m", "gates")
+
+
+class TierSemanticsTests(GateCase):
+    def test_unknown_tier_and_unknown_key_are_fail_in_both_tiers(self) -> None:
+        for bad in (
+            {"command": [PY, "-c", "pass"], "tier": "nightly"},
+            {"command": [PY, "-c", "pass"], "tier": 3},
+            {"command": [PY, "-c", "pass"], "tier": "fast", "surprise": True},
+            {"command": [PY, "-c", "pass"], "changed_glob": "*.py"},
+        ):
+            repo = self.make_repo({"quality_gate_commands": [bad]}, name="bad")
+            self.git(repo, "checkout", "-q", "-b", "work")
+            self.commit_file(repo, "a.txt", "x\n")
+            rc_fast, out_fast, _ = self.vs(repo, "gate", "--fast")
+            self.assertEqual(rc_fast, gates.EXIT_FAIL, (bad, out_fast))
+            self.assertIn("malformed", out_fast)
+            rc_full, out_full, _ = self.vs(repo, "gate", "--full", "--base", "HEAD~1")
+            self.assertEqual(rc_full, gates.EXIT_FAIL, (bad, out_full))
+            shutil.rmtree(str(repo), ignore_errors=True)
+
+    def test_legacy_plain_entry_is_full_and_pre_commit_commands_are_fast(self) -> None:
+        marker = "import pathlib; pathlib.Path('{}').write_text('ran')"
+        repo = self.make_repo(
+            {
+                "quality_gate_commands": [[PY, "-c", marker.format("legacy.flag")]],
+                "pre_commit_commands": [[PY, "-c", marker.format("precommit.flag")]],
+            }
+        )
+        rc, out, _ = self.vs(repo, "gate", "--fast")
+        self.assertEqual(rc, gates.EXIT_PASS, out)
+        self.assertTrue((repo / "precommit.flag").is_file())
+        self.assertFalse((repo / "legacy.flag").exists(), "a plain list entry is tier full, not fast")
+        (repo / "precommit.flag").unlink()
+        self.git(repo, "checkout", "-q", "-b", "work")
+        self.commit_file(repo, "a.txt", "x\n")
+        rc, out, _ = self.vs(repo, "gate", "--full", "--base", "HEAD~1")
+        self.assertEqual(rc, gates.EXIT_PASS, out)
+        self.assertTrue((repo / "legacy.flag").is_file())
+        self.assertTrue((repo / "precommit.flag").is_file())
+
+    def test_python_token_resolves_in_fast(self) -> None:
+        script = "import sys; open('exe.txt', 'w').write(sys.executable)"
+        repo = self.make_repo({"quality_gate_commands": [{"command": [PY, "-c", script], "tier": "fast"}]})
+        rc, out, _ = self.vs(repo, "gate", "--fast")
+        self.assertEqual(rc, gates.EXIT_PASS, out)
+        used = (repo / "exe.txt").read_text(encoding="utf-8")
+        self.assertEqual(os.path.normcase(os.path.realpath(used)), os.path.normcase(os.path.realpath(sys.executable)))
+        self.assertEqual(gates._resolve_command(["python3", "-V"]), [sys.executable, "-V"])
+
+    def test_fast_changed_glob_and_changed_expansion(self) -> None:
+        dump = "import sys, json; open('args.json', 'w').write(json.dumps(sys.argv[1:]))"
+        repo = self.make_repo(
+            {"quality_gate_commands": [
+                {"command": [PY, "-c", dump, "{changed}"], "tier": "fast", "changed_glob": ["*.py"]},
+            ]}
+        )
+        (repo / "notes.txt").write_text("n\n", encoding="utf-8")
+        self.git(repo, "add", "notes.txt")
+        rc, out, _ = self.vs(repo, "gate", "--fast")
+        self.assertEqual(rc, gates.EXIT_PASS, out)
+        self.assertIn("skipped", out)
+        self.assertFalse((repo / "args.json").exists(), "no staged path matches *.py")
+        (repo / "src").mkdir()
+        (repo / "src" / "m.py").write_text("x = 1\n", encoding="utf-8")
+        self.git(repo, "add", "src/m.py")
+        rc, out, _ = self.vs(repo, "gate", "--fast")
+        self.assertEqual(rc, gates.EXIT_PASS, out)
+        self.assertEqual(json.loads((repo / "args.json").read_text(encoding="utf-8")), ["src/m.py"])
+
+    def test_changed_falls_back_to_no_substitution_above_limit(self) -> None:
+        paths = ["p" * 100] * 81
+        self.assertEqual(gates.expand_changed(["t", "{changed}"], paths[:2]), ["t", *paths[:2]])
+        self.assertEqual(gates.expand_changed(["t", "{changed}"], paths), ["t"])
+        self.assertEqual(gates.expand_changed(["t"], paths), ["t"])
+
+    def test_fast_scans_block_secret_and_weakening_before_commands(self) -> None:
+        repo = self.make_repo({"quality_gate_commands": [{"command": [PY, "-c", "open('ran.flag','w')"], "tier": "fast"}]})
+        token = "sk-" + "a1" * 12  # assembled so this file holds no literal token
+        (repo / "cfg.py").write_text(f'KEY = "{token}"\n', encoding="utf-8")
+        self.git(repo, "add", "cfg.py")
+        rc, out, _ = self.vs(repo, "gate", "--fast")
+        self.assertEqual(rc, gates.EXIT_FAIL)
+        self.assertIn("Secret scan", out)
+        self.assertFalse((repo / "ran.flag").exists())
+        self.git(repo, "rm", "-q", "-f", "cfg.py")
+        (repo / "t.py").write_text("import unittest\n@unittest.skip('x')\ndef t(): pass\n", encoding="utf-8")
+        self.git(repo, "add", "t.py")
+        rc, out, _ = self.vs(repo, "gate", "--fast")
+        self.assertEqual(rc, gates.EXIT_FAIL)
+        self.assertIn("test skip decorator", out)
+
+    def test_failing_command_is_fail_and_legacy_score_is_only_informational(self) -> None:
+        repo = self.make_repo({"quality_gate_commands": [[PY, "-c", "import sys; sys.exit(3)"]]})
+        ok, score, checks = gates.evaluate_gate(repo, static_only=False)
+        self.assertFalse(ok)
+        self.assertLess(score, 85.0)
+        self.assertFalse(next(c for c in checks if c.name == "gate_cmd_1").passed)
+        self.assertFalse(hasattr(checks[0], "score"))
+
+
+class FullGateTests(GateCase):
+    def test_dirty_tree_makes_full_inconclusive(self) -> None:
+        repo = self.make_repo({"quality_gate_commands": [[PY, "-c", "pass"]]})
+        self.git(repo, "checkout", "-q", "-b", "work")
+        self.commit_file(repo, "a.txt", "x\n")
+        (repo / "a.txt").write_text("changed\n", encoding="utf-8")  # unstaged edit to a tracked file
+        rc, out, _ = self.vs(repo, "gate", "--full", "--base", "HEAD~1")
+        self.assertEqual(rc, gates.EXIT_INCONCLUSIVE, out)
+        self.assertIn("clean tree", out)
+        self.assertFalse((repo / ".verifystack" / "run").exists(), "no layer1.json for an inconclusive run")
+        self.git(repo, "checkout", "--", "a.txt")
+        (repo / "stray.txt").write_text("untracked\n", encoding="utf-8")  # untracked counts in the range scope
+        rc, out, _ = self.vs(repo, "gate", "--full", "--base", "HEAD~1")
+        self.assertEqual(rc, gates.EXIT_INCONCLUSIVE, out)
+
+    def test_staged_scope_needs_no_unstaged_tracked_edits_but_allows_staged(self) -> None:
+        repo = self.make_repo({"quality_gate_commands": [[PY, "-c", "pass"]]})
+        self.commit_file(repo, "a.txt", "one\n")
+        (repo / "a.txt").write_text("two\n", encoding="utf-8")
+        self.git(repo, "add", "a.txt")
+        rc, out, _ = self.vs(repo, "gate", "--full", "--staged")
+        self.assertEqual(rc, gates.EXIT_PASS, out)
+        (repo / "a.txt").write_text("three\n", encoding="utf-8")  # now an unstaged edit on top
+        rc, out, _ = self.vs(repo, "gate", "--full", "--staged")
+        self.assertEqual(rc, gates.EXIT_INCONCLUSIVE, out)
+
+    def test_full_pass_writes_layer1_json_bound_to_patch_id(self) -> None:
+        repo = self.make_repo({"quality_gate_commands": [[PY, "-c", "print('ok')"], {"command": [PY, "-c", "pass"], "tier": "fast"}]})
+        self.git(repo, "checkout", "-q", "-b", "work")
+        self.commit_file(repo, "a.txt", "x\n")
+        rc, out, _ = self.vs(repo, "gate", "--full", "--base", "HEAD~1")
+        self.assertEqual(rc, gates.EXIT_PASS, out)
+        _, pid_out, _ = self.vs(repo, "patch-id", "--base", "HEAD~1", "--json")
+        patch_id = json.loads(pid_out)["patch_id"]
+        doc = json.loads((repo / ".verifystack" / "run" / patch_id / "layer1.json").read_text(encoding="utf-8"))
+        self.assertEqual(doc["patch_id"], patch_id)
+        self.assertEqual(doc["tier"], "full")
+        self.assertIs(doc["passed"], True)
+        self.assertIs(doc["clean_tree"], True)
+        self.assertEqual(len(doc["results"]), 2, "full runs every entry, fast ones included")
+        self.assertEqual(
+            doc["gates_sha256"],
+            __import__("hashlib").sha256((repo / ".verifystack" / "gates.json").read_bytes()).hexdigest(),
+        )
+
+    def test_full_failure_is_recorded_as_failed(self) -> None:
+        repo = self.make_repo({"quality_gate_commands": [[PY, "-c", "import sys; sys.exit(1)"]]})
+        self.git(repo, "checkout", "-q", "-b", "work")
+        self.commit_file(repo, "a.txt", "x\n")
+        rc, out, _ = self.vs(repo, "gate", "--full", "--base", "HEAD~1")
+        self.assertEqual(rc, gates.EXIT_FAIL, out)
+        files = list((repo / ".verifystack" / "run").glob("*/layer1.json"))
+        self.assertEqual(len(files), 1)
+        self.assertIs(json.loads(files[0].read_text(encoding="utf-8"))["passed"], False)
+
+    def test_command_that_edits_tracked_files_is_inconclusive(self) -> None:
+        edit = "open('a.txt', 'w').write('mutated')"
+        repo = self.make_repo({"quality_gate_commands": [[PY, "-c", edit]]})
+        self.git(repo, "checkout", "-q", "-b", "work")
+        self.commit_file(repo, "a.txt", "x\n")
+        rc, out, _ = self.vs(repo, "gate", "--full", "--base", "HEAD~1")
+        self.assertEqual(rc, gates.EXIT_INCONCLUSIVE, out)
+
+    def test_unresolvable_base_is_a_config_error(self) -> None:
+        repo = self.make_repo({})
+        rc, _, err = self.vs(repo, "gate", "--full")
+        self.assertEqual(rc, gates.EXIT_CONFIG, err)
+
+    def test_legacy_quality_gate_shim_main_runs_the_full_gate(self) -> None:
+        repo = self.make_repo({"quality_gate_commands": [[PY, "-c", "pass"]]})
+        self.git(repo, "checkout", "-q", "-b", "work")
+        self.commit_file(repo, "a.txt", "x\n")
+        proc = subprocess.run(
+            [sys.executable, str(KIT_ROOT / "templates" / "quality_gate.template.py"),
+             "--repo-root", str(repo), "--base-ref", "HEAD~1", "--threshold", "85"],
+            env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(proc.returncode, gates.EXIT_PASS, proc.stdout + proc.stderr)
+        self.assertIn("deprecated", proc.stdout)
+
+
+class LockTests(GateCase):
+    def test_concurrent_gate_in_same_worktree_waits_then_reports_busy(self) -> None:
+        repo = self.make_repo({"lock_wait_seconds": 0.5})
+        with gates.gate_lock(gates.git_dir(repo), 1):
+            start = time.monotonic()
+            rc, out, _ = self.vs(repo, "gate", "--fast")
+            waited = time.monotonic() - start
+        self.assertEqual(rc, gates.EXIT_INCONCLUSIVE, out)
+        self.assertIn("busy", out)
+        self.assertGreaterEqual(waited, 0.4, "the second gate must wait before giving up")
+        rc, out, _ = self.vs(repo, "gate", "--fast")  # released: runs
+        self.assertEqual(rc, gates.EXIT_PASS, out)
+
+    def test_gate_in_another_worktree_is_not_blocked(self) -> None:
+        repo = self.make_repo({"lock_wait_seconds": 0.5})
+        other = self.root / "wt2"
+        self.git(repo, "worktree", "add", "-q", "-b", "other", str(other))
+        self.assertNotEqual(gates.git_dir(repo), gates.git_dir(other))
+        with gates.gate_lock(gates.git_dir(repo), 1):
+            rc, out, _ = self.vs(other, "gate", "--fast")
+            self.assertEqual(rc, gates.EXIT_PASS, out)
+            rc, out, _ = self.vs(repo, "gate", "--fast")
+            self.assertEqual(rc, gates.EXIT_INCONCLUSIVE, out)
+
+    def test_lock_is_released_when_the_holder_exits(self) -> None:
+        repo = self.make_repo({})
+        holder = subprocess.Popen(
+            [sys.executable, "-c",
+             "import sys; sys.path.insert(0, sys.argv[1]); from pathlib import Path\n"
+             "from verifystack import gates\n"
+             "with gates.gate_lock(gates.git_dir(Path(sys.argv[2])), 1):\n"
+             "    print('held', flush=True)\n"
+             "    sys.stdin.readline()\n",
+             str(KIT_ROOT / "scripts"), str(repo)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=self.env,
+        )
+        try:
+            self.assertEqual(holder.stdout.readline().strip(), "held")
+            with self.assertRaises(gates.GateBusy):
+                with gates.gate_lock(gates.git_dir(repo), 0.2):
+                    pass
+        finally:
+            holder.stdin.write("\n")
+            holder.stdin.flush()
+            holder.wait(timeout=30)
+            holder.stdin.close()
+            holder.stdout.close()
+        with gates.gate_lock(gates.git_dir(repo), 0.2):  # stale lock file left behind: still acquirable
+            pass
+
+
+if __name__ == "__main__":
+    unittest.main()

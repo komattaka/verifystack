@@ -44,6 +44,12 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_diff = sub.add_parser("diff", help="print the pinned diff the patch-id is computed from")
     _add_scope(p_diff)
+
+    p_gate = sub.add_parser("gate", help="Layer 1 gate: --fast (staged, every commit) or --full (clean tree, writes layer1.json)")
+    tier = p_gate.add_mutually_exclusive_group(required=True)
+    tier.add_argument("--fast", dest="tier", action="store_const", const="fast")
+    tier.add_argument("--full", dest="tier", action="store_const", const="full")
+    _add_scope(p_gate)
     return parser
 
 
@@ -58,6 +64,10 @@ def _fail(exc: patchid.PatchIdError, as_json: bool) -> int:
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = _build_parser().parse_args(argv)
+    if args.command == "gate":
+        from verifystack import gates
+
+        return gates.run_gate(Path.cwd(), args.tier, staged=args.staged, base=args.base)
     as_json = bool(getattr(args, "json", False))
     try:
         binding, diff = patchid.compute(Path.cwd(), staged=args.staged, base=args.base)
