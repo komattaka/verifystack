@@ -276,8 +276,11 @@ class VerifyStackTests(unittest.TestCase):
             synced_te = repo / ".agents" / "skills" / "trace-eval" / "SKILL.md"
             self.assertTrue(synced_te.is_file(), "Expected trace-eval/SKILL.md to sync into .agents/skills/")
             text = synced_te.read_text(encoding="utf-8")
-            self.assertIn("../../.verifystack/templates/action-trace.template.md", text)
             self.assertIn("../../.verifystack/templates/eval-benchmark.template.md", text)
+            verify_text = (repo / ".agents" / "skills" / "verify" / "SKILL.md").read_text(encoding="utf-8")
+            self.assertIn("../../.verifystack/templates/verifier-brief.md", verify_text)
+            self.assertIn("../../.verifystack/schemas/findings.schema.json", verify_text)
+            self.assertFalse((repo / ".verifystack" / "templates" / "action-trace.template.md").exists())
             self.assertEqual(check_markdown_links(repo), [])
 
     def test_mutation_kill_profile_missing_replay_execution(self) -> None:

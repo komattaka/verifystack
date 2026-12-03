@@ -2,3 +2,5 @@
 
 Entry point: ``scripts/vs.py`` (installed as ``.verifystack/scripts/vs.py``).
 """
+
+KIT_VERSION = "0.5.0"

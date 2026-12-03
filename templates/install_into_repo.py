@@ -3,7 +3,7 @@
 Non-destructive installer for absorbing verifystack's generic layer into a project.
 
 Copies the generic workflow layer (`AGENTS.md`, `profiles/`, `principles/`, `playbooks/`,
-`skills/`, `templates/`, and selected harness `profile.yaml`) plus the portable core
+`skills/`, `templates/`, `schemas/`, and selected harness `profile.yaml`) plus the portable core
 (`scripts/vs.py` and the `scripts/verifystack/` package) into `<target>/.verifystack/`,
 preserving all internal relative Markdown links. Optionally syncs portable skills into
 an agent discovery folder (e.g. `.agents/skills` or `.claude/skills`) with rewritten
@@ -13,13 +13,14 @@ relative links while keeping existing domain skills untouched.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shutil
 import sys
 from pathlib import Path
 
-MANAGED_DIRS = ("profiles", "principles", "playbooks", "skills", "templates")
+MANAGED_DIRS = ("profiles", "principles", "playbooks", "skills", "templates", "schemas")
 HELPER_SCRIPTS = ("preflight.py", "run_replay.py", "vs.py")
 CORE_PACKAGE = "verifystack"  # scripts/verifystack/ -> .verifystack/scripts/verifystack/
 EXISTING_GATE_CANDIDATES = (
@@ -75,6 +76,24 @@ def _rewrite_skill_links(
     return MD_LINK_PATTERN.sub(repl, content)
 
 
+def _verdict_storage(vs_dir: Path) -> str:
+    """`verdict.storage` from an existing `.verifystack/gates.json` (default and fallback: local)."""
+    try:
+        data = json.loads((vs_dir / "gates.json").read_text(encoding="utf-8"))
+        storage = data.get("verdict", {}).get("storage", "local")
+    except (OSError, ValueError, AttributeError):
+        return "local"
+    return "committed" if storage == "committed" else "local"
+
+
+def render_gitignore(storage: str) -> str:
+    """`.verifystack/.gitignore` (design v0.5 §3.2, D1): run/ always, verdicts/ unless committed."""
+    lines = ["# Managed by verifystack. Outputs stay local (design v0.5 D1).", "run/"]
+    if storage != "committed":
+        lines.append("verdicts/")
+    return "\n".join(lines) + "\n"
+
+
 def install_into_repo(
     kit_root: Path,
     target_repo: Path,
@@ -128,6 +147,14 @@ def install_into_repo(
             if _should_skip_copy(item):
                 continue
             record_copy(item, vs_dir / "scripts" / CORE_PACKAGE / item.relative_to(core_src))
+
+    # Verdicts and run outputs are local and git-ignored by default (D1).
+    gitignore = vs_dir / ".gitignore"
+    plan["copied"].append(gitignore.relative_to(target_repo).as_posix())
+    if not dry_run:
+        gitignore.parent.mkdir(parents=True, exist_ok=True)
+        with open(str(gitignore), "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(render_gitignore(_verdict_storage(vs_dir)))
 
     # Optionally mirror generic skills into agent discovery dir (e.g. .agents/skills)
     if skills_dir:

@@ -1,6 +1,6 @@
 # Offline Multi-Trial Replay Benchmark (`<repo_name>`)
 
-> Generated from [eval-benchmark.template.md](eval-benchmark.template.md) (paired with [action-trace.template.md](action-trace.template.md)) for [trace-eval](../skills/trace-eval/SKILL.md) Mode B (`N = 10–15` repeated trials).
+> Generated from [eval-benchmark.template.md](eval-benchmark.template.md) for [trace-eval](../skills/trace-eval/SKILL.md) Mode B (`N = 10–15` repeated trials).
 > Scenarios MUST be derived from this repository's real domain failure modes (never limited to fixed industry buckets).
 
 - **Adoption Tier**: `full` | `light (deferred)`

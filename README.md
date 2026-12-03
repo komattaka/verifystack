@@ -12,10 +12,10 @@
 
 Built and refined across real ML, audio DSP, and full-stack product engineering (while taking minimalist inspiration such as *"Less, but better"* and runtime-proof thinking from workflows like `pstack`), **`verifystack`** goes beyond prompt-only or fixed PR-centric agent rules by pairing disciplined workflows with **SRE / Platform hard constraints and quantitative verification**:
 
-1. **Hard Constraints alongside Soft Guidelines**: Automated `quality_gate` scorecards, Git hooks, mutation-kill verification, and anti-tampering checks physically block shallow or weakened tests.
+1. **Hard Constraints alongside Soft Guidelines**: Hard Layer 1 gates (every check PASS or FAIL), Git hooks, mutation-kill verification, and anti-tampering checks physically block shallow or weakened tests.
 2. **Dual-Layer Verification**:
    - **Layer 1 — Deterministic Verifier**: Unit tests, property tests, mutation kills, end-to-end assertions, static diff/secret checks.
-   - **Layer 2 — Multi-Criteria `LLM-as-a-Verifier`** *(Kwok et al., [arXiv:2607.05391](https://arxiv.org/abs/2607.05391))*: Independent context verification decomposed into 5 orthogonal criteria (`Correctness`, `Contract/Conflict`, `Decision Compliance`, `Test/Mutation Integrity`, `Diff Hygiene`), requiring concrete `file:line` or command reproduction evidence.
+   - **Layer 2 — Evidence-bound findings, code-computed verdict**: an independent verifier checks 5 categories (`correctness`, `contract`, `decision`, `test_integrity`, `hygiene_security`) and emits CONFIRMED (traced to `path:line`) or PLAUSIBLE findings; `vs verdict` computes `PASS | FAIL | INCONCLUSIVE` from them and binds it to the patch-id. The LLM never scores the change.
 3. **Human Decisions Never Get Overwritten**: An append-only Decision Trace Ledger outranks playbooks, principles, and agent improvisation.
 4. **Parallel-Safe by Construction**: Risk-tiered playbooks + automatic 10-line Write Scope Leases + automatic escalation when touching shared hub contracts (`types`, `schema`, `package.json`), paired with `git worktree` / isolated workspaces.
 5. **Harness & Model Portable**: Playbooks and skills reference 4 abstract roles (`reasoning`, `execution`, `fast_scan`, `verifier`) mapped cleanly per environment in [profiles/](profiles/generic.yaml).
@@ -44,10 +44,11 @@ flowchart LR
 | [principles/](principles/ledger-precedence.md) | 10 atomic engineering principles (`1 file = 1 rule`) | Frontmatter `id`, `trigger`, `enforcement: soft\|hard` |
 | [playbooks/](playbooks/bugfix.md) | 7 risk-tiered workflows | `investigate`, `bugfix`, `feature-light`, `feature-planned`, `refactor`, `experiment`, `ship` |
 | [skills/](skills/verify/SKILL.md) | 6 portable agent skills (`SKILL.md`) | `verify`, `clean-diff`, `how-why`, `blast-radius`, `arena`, `trace-eval` (2-mode behavioral eval) |
-| [templates/](templates/onboarding-prompt.md) | Ready-to-adopt Gate, Onboarding, Eval & Ledger templates | `onboarding-prompt.md`, `eval-benchmark.template.md`, `decision-ledger.md`, `action-trace.template.md`, `quality_gate`, non-destructive installer |
+| [templates/](templates/onboarding-prompt.md) | Ready-to-adopt Gate, Onboarding, Eval & Ledger templates | `onboarding-prompt.md`, `eval-benchmark.template.md`, `decision-ledger.md`, `verifier-brief.md`, `quality_gate`, non-destructive installer |
+| [schemas/](schemas/findings.schema.json) | `verifystack/findings@1` (verifier output) and `verifystack/verdict@1` (code output) | JSON Schema subset checked by `jsonschema_lite.py`; verdicts stay local and git-ignored by default |
 | [scripts/init_project.py](scripts/init_project.py) | Harness-agnostic project onboarding CLI | Auto-detects stack/commands/hubs & emits tailored onboarding brief |
 | [scripts/validate_kit.py](scripts/validate_kit.py) | Self-integrity validator (zero third-party deps) | Checks line budget, broken links, profile parity, zero leaked model IDs |
-| [scripts/vs.py](scripts/vs.py) | v0.5 portable core (in progress; installed to `.verifystack/scripts/`) | `vs patch-id [--base REF \| --staged] [--json]`, `vs diff`: the pinned, config-independent diff and its `git patch-id --verbatim` (exit 3 = cannot bind) |
+| [scripts/vs.py](scripts/vs.py) | v0.5 portable core (in progress; installed to `.verifystack/scripts/`) | `vs patch-id`, `vs diff` (pinned diff, `git patch-id --verbatim`), `vs gate --fast\|--full`, `vs review --prepare`, `vs verdict record\|check`; exit 0 PASS, 1 FAIL, 2 INCONCLUSIVE, 3 config error |
 
 ---
 
@@ -94,7 +95,7 @@ python3 scripts/init_project.py --target /path/to/your-repo --profile generic --
 
 ### 3. Behavioral Evaluation (`trace-eval`): Online Telemetry vs. Offline 10–15-Trial Replay
 Prompt rules and new LLM versions suffer from stochastic variance; 1–2 heterogeneous tasks are not enough to judge a model upgrade:
-- **Mode A — Online Operational Telemetry (`N = 1–3` real tasks)**: Records honest traces ([action-trace.template.md](templates/action-trace.template.md)) when updating `AGENTS.md`, playbooks, or skills to catch workflow friction early.
+- **Mode A — Online Operational Telemetry (`N = 1–3` real tasks)**: Reads the generated verdicts (`.verifystack/verdicts/`) when updating `AGENTS.md`, playbooks, or skills to catch workflow friction early.
 - **Mode B — Offline Fixed Replay Benchmark (`N = 10–15` repeated trials)**: Mandatory before adopting a new LLM or pruning core rules (optional/deferred in `light` tier). Resets `git worktree` (or the harness workflow defined in `replay_execution` inside `profiles/*.yaml`) to frozen snapshots and scores AI-proposed domain scenarios recorded in [eval-benchmark.template.md](templates/eval-benchmark.template.md) (`Defect Recall`, `FP Rate`, `pass@1`, `pass^k`, `Stop-Rule Adherence k/N`). See [trace-eval/SKILL.md](skills/trace-eval/SKILL.md).
 
 ---
@@ -103,9 +104,9 @@ Prompt rules and new LLM versions suffer from stochastic variance; 1–2 heterog
 
 Prompt-only agent kits often break down over weeks of real development: teams and solo builders evolve away from rigid rituals (whether working via PRs or pushing directly to `main`), while natural-language reminders ("don't skip tests") silently erode under model drift. **`verifystack`** enforces invariants mechanically regardless of git workflow style:
 
-- **Hard Guardrails That Cannot Be Talked Around**: Append-only Decision Trace Ledger (`D-XXX` precedence), 5-axis automated `quality_gate` scorecards with anti-weakening Git diff / Index checks, mutation-backed tests (killing shallow AI-generated assertions), and split-leakage prevention for experiments.
+- **Hard Guardrails That Cannot Be Talked Around**: Append-only Decision Trace Ledger (`D-XXX` precedence), hard Layer 1 gates with anti-weakening Git diff / Index checks, mutation-backed tests (killing shallow AI-generated assertions), and split-leakage prevention for experiments.
 - **Mutation-Safe Diff Hygiene (`clean-diff`)**: Unlike naive slop-removal prompts that accidentally delete subtle edge-case guards, `clean-diff` re-runs unit and mutation-kill suites after pruning and reverts any edit that drops kill parity.
-- **Evidence-Backed Dual-Layer Verification (`verify`)**: Decomposes independent review into 5 orthogonal criteria (`Correctness`, `Contract/Conflict`, `Decision Compliance`, `Test/Mutation Integrity`, `Diff Hygiene`) requiring concrete `file:line` or execution proof alongside Layer 1 hard gates.
+- **Evidence-Bound Verification (`verify`)**: An independent verifier emits findings with `path:line` and a concrete scenario; code computes the verdict (worst case wins, missing evidence is INCONCLUSIVE) and binds it to the exact patch-id, so any later edit makes it stale.
 - **Institutional Memory First (`how-why`)**: Queries `docs/decisions/decision-ledger.md` before refactoring or reversing legacy constraints so agents stop "fixing" intentional architecture.
 - **Conflict-Safe Parallelism + 2-Mode Eval (`trace-eval`)**: Compresses guidance into **7 practical playbooks** guarded by automatic `Write Scope` leases and shared-hub escalation, plus Mode A/B trace evaluation (with a `--tier light` quick-start escape hatch).
 - **Harness & Model Portable**: Core markdown workflows never hardcode concrete commercial model IDs; harness and replay mappings live solely in `profiles/*.yaml` (`generic`, `antigravity`, `claude-code`, `codex`, `cursor`).

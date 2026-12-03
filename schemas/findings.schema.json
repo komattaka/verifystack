@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "verifystack/findings@1",
+  "title": "verifystack verifier findings",
+  "description": "Verifier output. Code, not the verifier, computes PASS/FAIL/INCONCLUSIVE from it (design v0.5 §3.1, §4).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "patch_id", "verifier", "coverage", "findings", "summary"],
+  "properties": {
+    "schema": {"const": "verifystack/findings@1"},
+    "patch_id": {
+      "description": "The patch-id the verifier computed itself with `vs patch-id`.",
+      "type": "string",
+      "pattern": "^([0-9a-f]{40}|[0-9a-f]{64}|empty)$"
+    },
+    "verifier": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tool", "model", "model_family", "tier"],
+      "properties": {
+        "tool": {"type": "string", "minLength": 1, "maxLength": 64},
+        "model": {"type": "string", "minLength": 1, "maxLength": 128},
+        "model_family": {"type": "string", "minLength": 1, "maxLength": 64},
+        "tier": {"enum": ["light", "standard", "high"]}
+      }
+    },
+    "coverage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["paths_reviewed", "categories_checked"],
+      "properties": {
+        "paths_reviewed": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 4096}},
+        "categories_checked": {
+          "type": "array",
+          "maxItems": 5,
+          "items": {"enum": ["correctness", "contract", "decision", "test_integrity", "hygiene_security"]}
+        }
+      }
+    },
+    "findings": {
+      "type": "array",
+      "maxItems": 200,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "status", "category", "root_cause", "scenario"],
+        "properties": {
+          "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$"},
+          "status": {"enum": ["CONFIRMED", "PLAUSIBLE"]},
+          "category": {"enum": ["correctness", "contract", "decision", "test_integrity", "hygiene_security"]},
+          "root_cause": {"type": "string", "maxLength": 64, "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"},
+          "path": {"type": ["string", "null"], "maxLength": 4096},
+          "line": {"type": ["integer", "null"], "minimum": 1},
+          "scenario": {"type": "string", "minLength": 1, "maxLength": 2000},
+          "repro": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["command", "exit", "output_excerpt"],
+            "properties": {
+              "command": {"type": "string", "minLength": 1, "maxLength": 2000},
+              "exit": {"type": "integer"},
+              "output_excerpt": {"type": "string", "maxLength": 4000}
+            }
+          },
+          "in_threat_model": {"type": "boolean"}
+        }
+      }
+    },
+    "summary": {"type": "string", "maxLength": 500}
+  }
+}

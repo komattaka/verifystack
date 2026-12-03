@@ -41,8 +41,8 @@ Playbooks and skills reference abstract roles (`reasoning`, `execution`, `fast_s
 | Final verification, diff hygiene & push | [ship.md](playbooks/ship.md) | [clean-diff](skills/clean-diff/SKILL.md), [verify](skills/verify/SKILL.md) |
 | Update `AGENTS.md`, `profile.yaml`, or hard principles | [ship.md](playbooks/ship.md) | [trace-eval](skills/trace-eval/SKILL.md) (auto-triggered) |
 
-## 6. Dual-Layer Verification Invariant
-1. **Layer 1 (Deterministic Gate)**: Run real tests, mutation-kill checks, typecheck/build, and [quality_gate.template.py](templates/quality_gate.template.py). Never weaken assertions ([no-test-weakening.md](principles/no-test-weakening.md)).
-2. **Layer 2 (Multi-Criteria LLM Verifier)**: Run [verify/SKILL.md](skills/verify/SKILL.md) in an independent context across 5 orthogonal criteria before shipping non-trivial changes.
-3. **Meta-Change Auto-Trigger (`trace-eval`)**: Automatically run [trace-eval](skills/trace-eval/SKILL.md) with [action-trace.template.md](templates/action-trace.template.md) when modifying LLM models, `profiles/*.yaml`, `AGENTS.md`, `enforcement: hard` principles, or `verify`/`trace-eval` specs.
+## 6. Verification Invariant (`vs` = `python3 .verifystack/scripts/vs.py`)
+1. **Layer 1**: `vs gate --full` (real tests, static scans; every check PASS or FAIL). Never weaken assertions ([no-test-weakening.md](principles/no-test-weakening.md)).
+2. **Verdict**: an independent verifier returns findings per [verify](skills/verify/SKILL.md); `vs verdict record` computes PASS/FAIL/INCONCLUSIVE for the patch-id, `vs verdict check` must exit 0 before shipping. The LLM never decides pass or fail.
+3. **Meta-Change Auto-Trigger (`trace-eval`)**: Automatically run [trace-eval](skills/trace-eval/SKILL.md) when modifying LLM models, `profiles/*.yaml`, `AGENTS.md`, `enforcement: hard` principles, or `verify`/`trace-eval` specs.
 4. **Traceability**: Label unexecuted hypotheses as *Inferred*, observed outputs as *Measured*, and cite 1-line `Principle / Decision ID` only at real design forks ([decision-trace-citation.md](principles/decision-trace-citation.md)).

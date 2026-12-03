@@ -50,6 +50,27 @@ def _build_parser() -> argparse.ArgumentParser:
     tier.add_argument("--fast", dest="tier", action="store_const", const="fast")
     tier.add_argument("--full", dest="tier", action="store_const", const="full")
     _add_scope(p_gate)
+
+    p_review = sub.add_parser("review", help="--prepare: write the verifier brief (no diff text, no author summary)")
+    p_review.add_argument("--prepare", action="store_true", required=True, help="write .verifystack/run/<patch-id>/brief.md")
+    p_review.add_argument("--threat-model", default=None, metavar="FILE", help="bind a threat model (sha256 in the verdict)")
+    _add_scope(p_review)
+
+    p_verdict = sub.add_parser("verdict", help="record: compute the verdict from findings; check: is there a valid PASS?")
+    vsub = p_verdict.add_subparsers(dest="verdict_command", metavar="<record|check>", parser_class=_Parser)
+    vsub.required = True
+    p_rec = vsub.add_parser("record", help="validate findings, compute and write the verdict (attested_by: self)")
+    p_rec.add_argument("--from", dest="source", required=True, metavar="FILE|-", help="findings JSON (- = stdin)")
+    p_rec.add_argument("--author-tool", required=True)
+    p_rec.add_argument("--author-model", required=True)
+    p_rec.add_argument("--author-tier", required=True, choices=("light", "standard", "high"))
+    p_rec.add_argument("--author-family", default="unknown", help="author model family (for cross_family)")
+    _add_scope(p_rec)
+    p_chk = vsub.add_parser("check", help="exit 0 only when a valid PASS exists for the current patch-id")
+    chk_scope = p_chk.add_mutually_exclusive_group()
+    chk_scope.add_argument("--base", default=None)
+    chk_scope.add_argument("--staged", action="store_true")
+    p_chk.add_argument("--ref", default=None, metavar="SHA", help="check this commit instead of HEAD (range scope)")
     return parser
 
 
@@ -68,6 +89,24 @@ def main(argv: Optional[List[str]] = None) -> int:
         from verifystack import gates
 
         return gates.run_gate(Path.cwd(), args.tier, staged=args.staged, base=args.base)
+    if args.command == "review":
+        from verifystack import review
+
+        return review.prepare(Path.cwd(), staged=args.staged, base=args.base, threat_model=args.threat_model)
+    if args.command == "verdict":
+        from verifystack import verdict
+
+        if args.verdict_command == "record":
+            author = {
+                "tool": args.author_tool,
+                "model": args.author_model,
+                "model_family": args.author_family,
+                "tier": args.author_tier,
+            }
+            return verdict.record(Path.cwd(), args.source, author, staged=args.staged, base=args.base)
+        if args.staged and args.ref:
+            _build_parser().error("--ref and --staged are mutually exclusive")
+        return verdict.check(Path.cwd(), staged=args.staged, base=args.base, ref=args.ref)
     as_json = bool(getattr(args, "json", False))
     try:
         binding, diff = patchid.compute(Path.cwd(), staged=args.staged, base=args.base)

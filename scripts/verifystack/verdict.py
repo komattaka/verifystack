@@ -1,0 +1,800 @@
+"""Code-computed verdict bound to one patch-id (design v0.5 §3.1, §3.2, §3.3, §4).
+
+The verifier only emits findings. This module classifies each finding against the
+repository (citation in the diff or the evidence paths, line exists, concrete scenario),
+then takes the worst case over the §3.1 table: ``FAIL > INCONCLUSIVE > PASS``. Missing
+evidence is never a pass, and there is no override.
+
+``vs verdict record`` writes ``.verifystack/verdicts/<patch-id>.json``.
+``vs verdict check`` accepts it only when the file name, ``patch_id`` and the current
+patch-id agree, it is schema-valid, recomputing it from the stored inputs gives the stored
+result (a hand edit makes it stale), ``gates_sha256`` matches the current ``gates.json``,
+the kit version is supported, and the verdict is PASS. A same-patch-id rebase reuses it.
+"""
+
+from __future__ import annotations
+
+import datetime
+import fnmatch
+import hashlib
+import importlib
+import json
+import os
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from . import KIT_VERSION, findings, jsonschema_lite, patchid
+
+EXIT_PASS = 0
+EXIT_FAIL = 1
+EXIT_INCONCLUSIVE = 2
+EXIT_CONFIG = patchid.EXIT_CONFIG
+
+SCHEMA_ID = "verifystack/verdict@1"
+LAYER1_SCHEMA_ID = "verifystack/layer1@1"
+TIERS = ("light", "standard", "high")
+TIER_RANK = {t: i for i, t in enumerate(TIERS)}
+SEVERITY = {"PASS": 0, "INCONCLUSIVE": 1, "FAIL": 2}
+SUPPORTED_KIT = ((0, 5),)  # major.minor values whose verdicts this core accepts
+VERDICT_CONFIG_KEYS = ("enforce_at", "storage", "high_risk_paths", "small", "evidence_paths", "runner", "base")
+DEFAULT_SMALL = {"max_files": 1, "max_lines": 40}
+VERDICTS_DIR = Path(".verifystack") / "verdicts"
+RUN_DIR = Path(".verifystack") / "run"
+
+
+class ConfigError(Exception):
+    """Configuration problem: exit 3, never a pass."""
+
+    def __init__(self, message: str, hint: str = "") -> None:
+        super().__init__(message)
+        self.message = message
+        self.hint = hint
+
+
+# --------------------------------------------------------------------------- configuration
+
+
+@dataclass
+class VerdictConfig:
+    enforce_at: str = "push"
+    storage: str = "local"
+    high_risk_paths: List[str] = field(default_factory=list)
+    small_max_files: int = DEFAULT_SMALL["max_files"]
+    small_max_lines: int = DEFAULT_SMALL["max_lines"]
+    evidence_paths: List[str] = field(default_factory=list)
+    gates_sha256: Optional[str] = None
+
+
+def _str_list(value: object, key: str) -> List[str]:
+    if not isinstance(value, list) or not all(isinstance(v, str) and v.strip() for v in value):
+        raise ConfigError(f"gates.json verdict.{key} must be a list of non-empty strings")
+    return [v.strip() for v in value]
+
+
+def _non_negative_int(value: object, key: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ConfigError(f"gates.json verdict.small.{key} must be a non-negative integer")
+    return value
+
+
+def load_config(repo_root: Path) -> VerdictConfig:
+    """The ``verdict`` section of ``.verifystack/gates.json`` plus its sha256."""
+    path = repo_root / patchid.GATES_RELPATH
+    cfg = VerdictConfig()
+    if not path.is_file():
+        return cfg
+    try:
+        raw = path.read_bytes()
+        data = json.loads(raw.decode("utf-8-sig"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise ConfigError(f"{patchid.GATES_RELPATH.as_posix()} is not valid JSON: {exc}") from exc
+    cfg.gates_sha256 = hashlib.sha256(raw).hexdigest()
+    if not isinstance(data, dict):
+        raise ConfigError(f"{patchid.GATES_RELPATH.as_posix()} must be a JSON object")
+    section = data.get("verdict")
+    if section is None:
+        return cfg
+    if not isinstance(section, dict):
+        raise ConfigError("gates.json 'verdict' must be an object")
+    unknown = sorted(str(k) for k in section if k not in VERDICT_CONFIG_KEYS)
+    if unknown:
+        raise ConfigError(f"gates.json verdict has unknown key(s) {unknown} (allowed: {list(VERDICT_CONFIG_KEYS)})")
+    enforce_at = section.get("enforce_at", "push")
+    if enforce_at not in ("push", "commit"):
+        raise ConfigError("gates.json verdict.enforce_at must be 'push' or 'commit'")
+    storage = section.get("storage", "local")
+    if storage not in ("local", "committed"):
+        raise ConfigError("gates.json verdict.storage must be 'local' or 'committed'")
+    cfg.enforce_at, cfg.storage = enforce_at, storage
+    if "high_risk_paths" in section:
+        cfg.high_risk_paths = _str_list(section["high_risk_paths"], "high_risk_paths")
+    if "evidence_paths" in section:
+        cfg.evidence_paths = _str_list(section["evidence_paths"], "evidence_paths")
+        for p in cfg.evidence_paths:
+            if findings.normalize_path(p) is None:
+                raise ConfigError(f"gates.json verdict.evidence_paths entry {p!r} is not a repository-relative path")
+    small = section.get("small", DEFAULT_SMALL)
+    if not isinstance(small, dict) or set(small) - set(DEFAULT_SMALL):
+        raise ConfigError("gates.json verdict.small must be an object with max_files and max_lines")
+    cfg.small_max_files = _non_negative_int(small.get("max_files", DEFAULT_SMALL["max_files"]), "max_files")
+    cfg.small_max_lines = _non_negative_int(small.get("max_lines", DEFAULT_SMALL["max_lines"]), "max_lines")
+    runner = section.get("runner")
+    if runner is not None and not isinstance(runner, dict):  # the runner itself is S5
+        raise ConfigError("gates.json verdict.runner must be null or an object")
+    return cfg
+
+
+def cross_family_required(repo_root: Path) -> bool:
+    """S6 hook: ``roles.verifier.cross_family`` from the profile (read with miniyaml).
+
+    Until profiles are parsed by the core, the kit default ``cross_family: false`` applies.
+    """
+    return False
+
+
+# --------------------------------------------------------------------------- git reads
+
+
+def _git(repo_root: Path, *args: str) -> subprocess.CompletedProcess:
+    pins: List[str] = []
+    for item in patchid._PINNED_CONFIG:
+        pins += ["-c", item]
+    return patchid._run(["git", *pins, *args], repo_root, patchid._real_env())
+
+
+@dataclass
+class DiffStats:
+    files: int
+    added: int
+    deleted: int
+    paths: List[str]
+
+    def as_json(self) -> Dict[str, Any]:
+        return {"files": self.files, "added": self.added, "deleted": self.deleted, "paths": list(self.paths)}
+
+
+def diff_stats(repo_root: Path, binding: patchid.Binding) -> DiffStats:
+    """Files and line counts of the bound diff (same trees and exclusion as the patch-id)."""
+    proc = _git(
+        repo_root,
+        "diff",
+        "--numstat",
+        "-z",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        binding.base_tree,
+        binding.head_tree,
+        "--",
+        ".",
+        patchid.VERDICT_EXCLUDE,
+    )
+    if proc.returncode != 0:
+        raise ConfigError("git diff --numstat failed: " + proc.stderr.decode("utf-8", "replace").strip())
+    added = deleted = 0
+    paths: List[str] = []
+    for record in proc.stdout.decode("utf-8", "surrogateescape").split("\0"):
+        if not record:
+            continue
+        parts = record.split("\t", 2)
+        if len(parts) != 3:
+            raise ConfigError(f"unexpected numstat record {record!r}")
+        a, d, path = parts
+        added += int(a) if a.isdigit() else 0
+        deleted += int(d) if d.isdigit() else 0
+        paths.append(path)
+    paths.sort()
+    return DiffStats(len(paths), added, deleted, paths)
+
+
+def blob_line_count(repo_root: Path, tree: str, path: str) -> Optional[int]:
+    if not tree:
+        return None
+    proc = _git(repo_root, "cat-file", "blob", f"{tree}:{path}")
+    if proc.returncode != 0:
+        return None
+    return len(proc.stdout.splitlines())
+
+
+def current_branch(repo_root: Path) -> Optional[str]:
+    proc = _git(repo_root, "symbolic-ref", "--short", "-q", "HEAD")
+    out = proc.stdout.decode("utf-8", "replace").strip()
+    return out if proc.returncode == 0 and out else None
+
+
+# --------------------------------------------------------------------------- required tier
+
+
+def _glob_hit(path: str, pattern: str) -> bool:
+    pattern = pattern.replace("\\", "/")
+    if fnmatch.fnmatchcase(path, pattern):
+        return True
+    return pattern.startswith("**/") and fnmatch.fnmatchcase(path, pattern[3:])
+
+
+def _hub_touches(paths: List[str]) -> Tuple[Optional[bool], List[str]]:
+    try:
+        preflight = importlib.import_module("preflight")
+        hit, reasons = preflight.detect_hub_touches(list(paths))
+        return bool(hit), list(reasons)
+    except Exception as exc:  # noqa: BLE001 - fail closed below
+        return None, [f"hub detection unavailable ({exc.__class__.__name__})"]
+
+
+def required_tier(stats: DiffStats, cfg: VerdictConfig) -> Tuple[str, List[str]]:
+    """R4: ``high`` on a high-risk path, ``standard`` on a hub or above ``small``, else ``light``."""
+    high = []
+    for path in stats.paths:
+        for pattern in cfg.high_risk_paths:
+            if _glob_hit(path, pattern):
+                high.append(f"{path} matches high_risk_paths {pattern!r}")
+                break
+    if high:
+        return "high", high
+    reasons: List[str] = []
+    hub, hub_reasons = _hub_touches(stats.paths)
+    if hub is None:
+        reasons.append(hub_reasons[0] + "; treated as a hub touch")
+    elif hub:
+        reasons.extend(f"hub touched: {r}" for r in hub_reasons)
+    if stats.files > cfg.small_max_files:
+        reasons.append(f"files {stats.files} > small.max_files {cfg.small_max_files}")
+    lines = stats.added + stats.deleted
+    if lines > cfg.small_max_lines:
+        reasons.append(f"lines {lines} > small.max_lines {cfg.small_max_lines}")
+    return ("standard", reasons) if reasons else ("light", [])
+
+
+# --------------------------------------------------------------------------- citations
+
+
+class Citations:
+    """Decides whether a CONFIRMED finding's ``path``/``line`` is a real, in-scope citation."""
+
+    def __init__(self, repo_root: Path, binding: patchid.Binding, diff_paths: List[str], cfg: VerdictConfig):
+        self.root = repo_root
+        self.binding = binding
+        self.diff_paths = set(diff_paths)
+        prefixes = [findings.normalize_path(p) for p in cfg.evidence_paths]
+        prefixes.append((RUN_DIR / binding.patch_id).as_posix())
+        self.prefixes = [p for p in prefixes if p]
+
+    def _evidence_lines(self, rel: str) -> Optional[int]:
+        root = self.root.resolve()
+        target = (root / rel).resolve()
+        try:
+            target.relative_to(root)
+        except ValueError:
+            return None
+        if not target.is_file():
+            return None
+        try:
+            return len(target.read_bytes().splitlines())
+        except OSError:
+            return None
+
+    def __call__(self, raw_path: object, line: object) -> Optional[str]:
+        path = findings.normalize_path(raw_path)
+        if path is None:
+            return f"path {raw_path!r} is not a repository-relative path"
+        if path in self.diff_paths:
+            count = blob_line_count(self.root, self.binding.head_tree, path)
+            where = "the head"
+            if count is None:  # deleted file: cite the base
+                count = blob_line_count(self.root, self.binding.base_tree, path)
+                where = "the base"
+            if count is None:
+                return f"{path} exists neither at the head nor at the base"
+        elif any(path == p or path.startswith(p + "/") for p in self.prefixes):
+            count = self._evidence_lines(path)
+            where = "the evidence path"
+            if count is None:
+                return f"evidence file {path} does not exist"
+        else:
+            return f"{path} is outside the reviewed diff and the declared evidence paths"
+        if not isinstance(line, int) or isinstance(line, bool):
+            return "CONFIRMED needs a line"
+        if line > count:
+            return f"line {line} is beyond the end of {path} ({count} lines at {where})"
+        return None
+
+
+# --------------------------------------------------------------------------- computation
+
+Citer = Callable[[object, object], Optional[str]]
+
+
+def classify(item: Dict[str, Any], citer: Citer, threat_bound: bool) -> Tuple[str, Optional[str]]:
+    """Final class of one finding (§3.1 steps 1-3)."""
+    if item.get("status") != "CONFIRMED":
+        return "PLAUSIBLE", None
+    if item.get("path") is None or item.get("line") is None:
+        return "INCONCLUSIVE", "CONFIRMED needs path and line"
+    reason = citer(item.get("path"), item.get("line"))
+    if reason is None and len(str(item.get("scenario", "")).strip()) < findings.MIN_SCENARIO_CHARS:
+        reason = f"scenario shorter than {findings.MIN_SCENARIO_CHARS} characters (no concrete trace)"
+    if reason is not None:
+        return "INCONCLUSIVE", reason
+    if threat_bound and item.get("in_threat_model") is False:
+        return "PLAUSIBLE", "outside the bound threat model (capped at PLAUSIBLE)"
+    return "CONFIRMED", None
+
+
+def claimed_findings(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The verifier's claimed fields, with optional path/line made explicit."""
+    out = []
+    for item in items:
+        claimed = {k: item[k] for k in findings.CLAIMED_KEYS if k in item}
+        claimed.setdefault("path", None)
+        claimed.setdefault("line", None)
+        out.append(claimed)
+    return out
+
+
+@dataclass
+class Outcome:
+    verdict: str
+    reasons: List[str]
+    findings: List[Dict[str, Any]]
+    warnings: List[str]
+
+
+def _layer1_consistent(layer1: Dict[str, Any]) -> bool:
+    parts = [r.get("passed") is True for r in layer1.get("results", [])]
+    parts += [s.get("passed") is True for s in layer1.get("static", [])]
+    return bool(layer1.get("passed")) == all(parts)
+
+
+def compute(doc: Dict[str, Any], gates_sha256: Optional[str], citer: Citer) -> Outcome:
+    """Evaluate the §3.1 gate table over a verdict document's inputs. Worst wins."""
+    reasons: List[Tuple[str, str]] = []
+    warnings: List[str] = []
+
+    def add(severity: str, message: str) -> None:
+        reasons.append((severity, message))
+
+    patch = doc.get("patch_id")
+    layer1 = doc.get("layer1")
+    fdoc = doc.get("findings_document") or {}
+    valid = fdoc.get("valid") is True
+    verifier = doc.get("verifier") or {}
+    author = doc.get("author") or {}
+    diff_paths = list((doc.get("diff") or {}).get("paths", []))
+
+    out: List[Dict[str, Any]] = []
+    if valid:
+        threat_bound = doc.get("threat_model_sha256") is not None
+        for item in claimed_findings(doc.get("findings", [])):
+            final, why = classify(item, citer, threat_bound)
+            entry = dict(item)
+            entry["final"] = final
+            entry["downgrade_reason"] = why
+            out.append(entry)
+
+    # Row: Layer 1 full result recorded and failed -> FAIL
+    if isinstance(layer1, dict) and layer1.get("tier") == "full" and layer1.get("passed") is False:
+        failed = [" ".join(r.get("command") or []) for r in layer1.get("results", []) if not r.get("passed")]
+        failed += [s.get("name", "?") for s in layer1.get("static", []) if not s.get("passed")]
+        add("FAIL", "Layer 1 full gate failed: " + (", ".join(failed) or "see layer1.json"))
+    # Row: any finding with final class CONFIRMED -> FAIL
+    for f in out:
+        if f["final"] == "CONFIRMED":
+            add("FAIL", f"finding {f['id']} CONFIRMED at {f['path']}:{f['line']} [{f['category']}]")
+    # Row: Layer 1 missing, dirty tree, or gates_sha256 mismatch -> INCONCLUSIVE
+    if not isinstance(layer1, dict):
+        add("INCONCLUSIVE", "Layer 1 full result missing or unreadable: run `vs gate --full` on this patch-id")
+    else:
+        if layer1.get("tier") != "full":
+            add("INCONCLUSIVE", "Layer 1 result is not a full-tier run")
+        if layer1.get("patch_id") != patch:
+            add("INCONCLUSIVE", "Layer 1 result belongs to another patch-id")
+        if layer1.get("clean_tree") is not True:
+            add("INCONCLUSIVE", "Layer 1 ran on a dirty tree")
+        if layer1.get("gates_sha256") != gates_sha256:
+            add(
+                "INCONCLUSIVE",
+                f"gates_sha256 mismatch: Layer 1 ran with {layer1.get('gates_sha256')}, gates.json is now {gates_sha256}",
+            )
+        if not _layer1_consistent(layer1):
+            add("INCONCLUSIVE", "Layer 1 result is inconsistent (passed does not match its checks)")
+    # Row: findings document missing, unparseable, or schema-invalid -> INCONCLUSIVE
+    if not valid:
+        errors = fdoc.get("errors") or ["findings document invalid"]
+        add("INCONCLUSIVE", "findings document missing, unparseable, or schema-invalid: " + "; ".join(errors[:3]))
+    else:
+        # Row: findings.patch_id differs from the current patch-id -> INCONCLUSIVE
+        if doc.get("verifier_patch_id") != patch:
+            add(
+                "INCONCLUSIVE",
+                f"the verifier reviewed patch-id {doc.get('verifier_patch_id')}, not {patch}: re-run the review",
+            )
+        # Row: coverage incomplete -> INCONCLUSIVE
+        coverage = doc.get("coverage") or {}
+        reviewed = {findings.normalize_path(p) for p in coverage.get("paths_reviewed", [])}
+        missing = [p for p in diff_paths if p not in reviewed]
+        if missing:
+            shown = ", ".join(missing[:5]) + (" ..." if len(missing) > 5 else "")
+            add("INCONCLUSIVE", f"coverage.paths_reviewed misses diff path(s): {shown}")
+        checked = set(coverage.get("categories_checked", [])) & set(findings.CATEGORIES)
+        if len(checked) < len(findings.CATEGORIES):
+            absent = [c for c in findings.CATEGORIES if c not in checked]
+            add("INCONCLUSIVE", f"categories not checked: {', '.join(absent)}")
+        # Row: verifier tier below the required tier, or cross_family not met -> INCONCLUSIVE
+        vt, rt, at = verifier.get("tier"), doc.get("required_tier"), author.get("tier")
+        if TIER_RANK.get(vt, -1) < TIER_RANK.get(rt, len(TIERS)):
+            add("INCONCLUSIVE", f"verifier tier {vt} is below the required tier {rt}")
+        if doc.get("cross_family_required"):
+            vf = str(verifier.get("model_family") or "").strip().lower()
+            af = str(author.get("model_family") or "").strip().lower()
+            if not vf or not af or vf == "unknown" or af == "unknown" or vf == af:
+                add("INCONCLUSIVE", f"cross_family required: verifier family {vf or '?'} vs author family {af or '?'}")
+        if rt == "high":  # D5
+            if TIER_RANK.get(vt, -1) < TIER_RANK.get(at, len(TIERS)):
+                add("INCONCLUSIVE", f"required tier high: verifier tier {vt} is below the author tier {at}")
+            if verifier.get("attested_by") != "vs":
+                add("INCONCLUSIVE", "required tier high needs attested_by vs (D5): run `vs review --runner`")
+        # Row: any finding with final class INCONCLUSIVE -> INCONCLUSIVE
+        for f in out:
+            if f["final"] == "INCONCLUSIVE":
+                add("INCONCLUSIVE", f"finding {f['id']} INCONCLUSIVE: {f['downgrade_reason']}")
+    # Row: runner exit or status shows refusal, denial, or error -> INCONCLUSIVE
+    runner = doc.get("runner")
+    if isinstance(runner, dict) and runner.get("outcome") != "ok":
+        add(
+            "INCONCLUSIVE",
+            f"verifier runner {runner.get('outcome')} (exit {runner.get('exit')}, status {runner.get('status')})",
+        )
+    if verifier.get("attested_by") == "vs" and not isinstance(runner, dict):
+        add("INCONCLUSIVE", "attested_by vs without a runner record")
+
+    if verifier.get("attested_by") != "vs":
+        warnings.append("verifier attested_by self: not launched by `vs review --runner`; independence is self-declared")
+    plausible = [f["id"] for f in out if f["final"] == "PLAUSIBLE"]
+    if plausible:
+        warnings.append(f"non-blocking PLAUSIBLE finding(s): {', '.join(plausible)}")
+
+    verdict = "PASS"
+    for severity, _ in reasons:
+        if SEVERITY[severity] > SEVERITY[verdict]:
+            verdict = severity
+    ordered = [m for s, m in reasons if s == "FAIL"] + [m for s, m in reasons if s == "INCONCLUSIVE"]
+    return Outcome(verdict, ordered, out, warnings)
+
+
+# --------------------------------------------------------------------------- files
+
+
+def run_dir(repo_root: Path, patch_id: str) -> Path:
+    return repo_root / RUN_DIR / patch_id
+
+
+def verdict_path(repo_root: Path, patch_id: str) -> Path:
+    return repo_root / VERDICTS_DIR / f"{patch_id}.json"
+
+
+def _read_json(path: Path) -> Tuple[bool, Any]:
+    """(exists, parsed-or-None)."""
+    if not path.is_file():
+        return False, None
+    try:
+        return True, json.loads(path.read_bytes().decode("utf-8-sig"), parse_constant=findings._reject_constant)
+    except (OSError, UnicodeDecodeError, ValueError):
+        return True, None
+
+
+def read_layer1(repo_root: Path, patch_id: str, verdict_schema: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    _, data = _read_json(run_dir(repo_root, patch_id) / "layer1.json")
+    if not isinstance(data, dict):
+        return None
+    sub = verdict_schema["properties"]["layer1"]
+    if jsonschema_lite.validate(data, sub):
+        return None
+    return data
+
+
+def read_threat_model_sha(repo_root: Path, patch_id: str) -> Optional[str]:
+    exists, data = _read_json(run_dir(repo_root, patch_id) / "brief.json")
+    if not exists:
+        return None
+    sha = data.get("threat_model_sha256") if isinstance(data, dict) else "invalid"
+    if sha is None:
+        return None
+    if not isinstance(sha, str) or len(sha) != 64 or any(c not in "0123456789abcdef" for c in sha):
+        raise ConfigError(
+            f"{(RUN_DIR / patch_id / 'brief.json').as_posix()} is unreadable or has an invalid threat_model_sha256",
+            "re-run `vs review --prepare`",
+        )
+    return sha
+
+
+def _write_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    with open(str(tmp), "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+    os.replace(str(tmp), str(path))
+
+
+# --------------------------------------------------------------------------- record
+
+
+def _now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _read_findings_input(source: str, cwd: Path) -> Tuple[Optional[bytes], str]:
+    if source == "-":
+        return sys.stdin.buffer.read(), ""
+    path = Path(source)
+    if not path.is_absolute():
+        path = cwd / path
+    try:
+        return path.read_bytes(), ""
+    except OSError as exc:
+        return None, f"findings document missing: cannot read {source}: {exc.strerror or exc}"
+
+
+def build_document(
+    repo_root: Path,
+    binding: patchid.Binding,
+    cfg: VerdictConfig,
+    fdoc: findings.FindingsDoc,
+    author: Dict[str, str],
+    verdict_schema: Dict[str, Any],
+    runner: Optional[Dict[str, Any]] = None,
+    attested_by: str = "self",
+) -> Tuple[Dict[str, Any], Outcome]:
+    """Assemble and compute a verdict document (shared by `vs verdict record` and S5's runner)."""
+    stats = diff_stats(repo_root, binding)
+    tier, tier_reasons = required_tier(stats, cfg)
+    data = fdoc.data or {}
+    ver = data.get("verifier") or {}
+    doc: Dict[str, Any] = {
+        "schema": SCHEMA_ID,
+        "kit_version": KIT_VERSION,
+        "patch_id": binding.patch_id,
+        "scope": binding.scope,
+        "base": {"ref": binding.base_ref, "sha": binding.base_sha},
+        "head": binding.head,
+        "head_tree": binding.head_tree,
+        "branch": current_branch(repo_root),
+        "diff": stats.as_json(),
+        "required_tier": tier,
+        "required_tier_reasons": tier_reasons,
+        "cross_family_required": cross_family_required(repo_root),
+        "author": dict(author),
+        "verifier": {
+            "tool": ver.get("tool"),
+            "model": ver.get("model"),
+            "model_family": ver.get("model_family"),
+            "tier": ver.get("tier"),
+            "context": "fresh" if attested_by == "vs" else "unattested",
+            "isolation": "worktree" if attested_by == "vs" else "none",
+            "attested_by": attested_by,
+        },
+        "runner": runner,
+        "round": None,  # S6: derived from the branch's local verdicts since its last PASS
+        "threat_model_sha256": read_threat_model_sha(repo_root, binding.patch_id),
+        "layer1": read_layer1(repo_root, binding.patch_id, verdict_schema),
+        "findings_document": {"valid": fdoc.valid, "errors": list(fdoc.errors), "sha256": fdoc.sha256},
+        "verifier_patch_id": data.get("patch_id") if fdoc.valid else None,
+        "coverage": data.get("coverage") if fdoc.valid else None,
+        "findings": claimed_findings(data.get("findings", [])) if fdoc.valid else [],
+        "summary": data.get("summary") if fdoc.valid else None,
+        "created_at": _now(),
+    }
+    citer = Citations(repo_root, binding, stats.paths, cfg)
+    outcome = compute(doc, cfg.gates_sha256, citer)
+    doc["findings"] = outcome.findings
+    doc["verdict"] = outcome.verdict
+    doc["verdict_reasons"] = outcome.reasons
+    doc["warnings"] = outcome.warnings
+    return doc, outcome
+
+
+def _print_outcome(title: str, outcome: Outcome) -> None:
+    print(f"verdict: {outcome.verdict} ({title})")
+    for r in outcome.reasons:
+        print(f"  - {r}")
+    for f in outcome.findings:
+        note = f" ({f['downgrade_reason']})" if f.get("downgrade_reason") else ""
+        print(f"  * {f['id']} {f['status']} -> {f['final']}{note}")
+    for w in outcome.warnings:
+        print(f"  ! {w}")
+
+
+def _config_exit(exc: Exception, cmd: str) -> int:
+    sys.stderr.write(f"vs {cmd}: config error: {getattr(exc, 'message', exc)}\n")
+    hint = getattr(exc, "hint", "")
+    if hint:
+        sys.stderr.write(f"vs {cmd}: hint: {hint}\n")
+    return EXIT_CONFIG
+
+
+def record(
+    cwd: Path,
+    source: str,
+    author: Dict[str, str],
+    staged: bool = False,
+    base: Optional[str] = None,
+) -> int:
+    """`vs verdict record`: validate the findings, compute and write the verdict (attested_by self)."""
+    try:
+        root = patchid.repo_toplevel(cwd)
+        binding, _ = patchid.compute(root, staged=staged, base=base)
+        cfg = load_config(root)
+        fschema = findings.load_schema(findings.SCHEMA_FILE)
+        vschema = findings.load_schema(findings.VERDICT_SCHEMA_FILE)
+        raw, missing = _read_findings_input(source, Path(cwd))
+        fdoc = findings.parse(raw, fschema, missing)
+        if raw is not None:
+            stored = run_dir(root, binding.patch_id) / "findings.json"
+            stored.parent.mkdir(parents=True, exist_ok=True)
+            stored.write_bytes(raw)
+        doc, outcome = build_document(root, binding, cfg, fdoc, author, vschema)
+        problems = jsonschema_lite.validate(doc, vschema)
+        if problems:  # a core defect, never a pass
+            raise ConfigError("internal error: the computed verdict is schema-invalid: " + "; ".join(problems[:3]))
+        out = verdict_path(root, binding.patch_id)
+        _write_json(out, doc)
+    except (patchid.PatchIdError, ConfigError, jsonschema_lite.SchemaError) as exc:
+        return _config_exit(exc, "verdict record")
+    _print_outcome(f"patch-id {binding.patch_id}", outcome)
+    print(f"  written: {out.relative_to(root).as_posix()}")
+    return {"PASS": EXIT_PASS, "FAIL": EXIT_FAIL}.get(outcome.verdict, EXIT_INCONCLUSIVE)
+
+
+# --------------------------------------------------------------------------- check
+
+
+@dataclass
+class CheckResult:
+    ok: bool  # a valid verdict with verdict == PASS for the current patch-id
+    patch_id: Optional[str]
+    verdict: Optional[str]  # stored verdict when the file is valid and fresh
+    problems: List[str]
+
+
+def _kit_supported(version: str) -> bool:
+    try:
+        major, minor = (int(x) for x in version.split(".")[:2])
+    except ValueError:
+        return False
+    return (major, minor) in SUPPORTED_KIT
+
+
+def verify(repo_root: Path, binding: patchid.Binding) -> CheckResult:
+    """Validate ``verdicts/<patch-id>.json`` against the current state (used by check and hooks)."""
+    patch = binding.patch_id
+    path = verdict_path(repo_root, patch)
+    rel = path.relative_to(repo_root).as_posix()
+
+    def stale(*problems: str) -> CheckResult:
+        return CheckResult(False, patch, None, list(problems))
+
+    exists, doc = _read_json(path)
+    if not exists:
+        return stale(f"no verdict for patch-id {patch} ({rel} not found)")
+    if not isinstance(doc, dict):
+        return stale(f"{rel} is not valid JSON")
+    cfg = load_config(repo_root)
+    fschema = findings.load_schema(findings.SCHEMA_FILE)
+    vschema = findings.load_schema(findings.VERDICT_SCHEMA_FILE)
+    errors = jsonschema_lite.validate(doc, vschema)
+    if errors:
+        return stale(f"{rel} is schema-invalid: " + "; ".join(errors[:3]))
+    if doc["patch_id"] != patch:
+        return stale(f"{rel} carries patch_id {doc['patch_id']}, the current patch-id is {patch}")
+    if not _kit_supported(doc["kit_version"]):
+        return stale(f"{rel} kit_version {doc['kit_version']} is not supported by this core ({KIT_VERSION})")
+
+    problems: List[str] = []
+    stats = diff_stats(repo_root, binding)
+    if not jsonschema_lite.json_equal(doc["diff"], stats.as_json()):
+        problems.append("stored diff summary does not match the current diff")
+    tier, tier_reasons = required_tier(stats, cfg)
+    if doc["required_tier"] != tier or doc["required_tier_reasons"] != tier_reasons:
+        problems.append(f"stored required_tier {doc['required_tier']} does not match the recomputed {tier}")
+    if doc["cross_family_required"] != cross_family_required(repo_root):
+        problems.append("stored cross_family_required does not match the profile")
+    layer1 = doc.get("layer1")
+    if isinstance(layer1, dict) and layer1.get("gates_sha256") != cfg.gates_sha256:
+        problems.append(
+            f"gates_sha256 mismatch: the verdict's Layer 1 ran with {layer1.get('gates_sha256')}, "
+            f"gates.json is now {cfg.gates_sha256}"
+        )
+
+    rdir = run_dir(repo_root, patch)
+    l1_exists, _ = _read_json(rdir / "layer1.json")
+    if l1_exists and not jsonschema_lite.json_equal(read_layer1(repo_root, patch, vschema), layer1):
+        problems.append("stored layer1 differs from .verifystack/run/<patch-id>/layer1.json")
+    fpath = rdir / "findings.json"
+    fdoc_stored = doc["findings_document"]
+    if fpath.is_file():
+        raw = fpath.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != fdoc_stored["sha256"]:
+            problems.append("stored findings_document.sha256 differs from .verifystack/run/<patch-id>/findings.json")
+        else:
+            fresh = findings.parse(raw, fschema)
+            if fresh.valid != fdoc_stored["valid"]:
+                problems.append("stored findings_document.valid does not match the findings file")
+            elif fresh.valid and not jsonschema_lite.json_equal(
+                findings.rebuild(doc),
+                findings.rebuild(
+                    {
+                        "verifier_patch_id": fresh.data["patch_id"],
+                        "verifier": fresh.data["verifier"],
+                        "coverage": fresh.data["coverage"],
+                        "findings": claimed_findings(fresh.data["findings"]),
+                        "summary": fresh.data["summary"],
+                    }
+                ),
+            ):
+                problems.append("stored findings differ from .verifystack/run/<patch-id>/findings.json")
+    if fdoc_stored["valid"]:
+        rebuilt_errors = findings.validate_document(findings.rebuild(doc), fschema)
+        if rebuilt_errors:
+            problems.append("stored findings are not a valid findings document: " + "; ".join(rebuilt_errors[:3]))
+    try:
+        tm = read_threat_model_sha(repo_root, patch)
+    except ConfigError as exc:
+        problems.append(exc.message)
+    else:
+        if (rdir / "brief.json").is_file() and tm != doc["threat_model_sha256"]:
+            problems.append("stored threat_model_sha256 differs from the prepared brief")
+
+    citer = Citations(repo_root, binding, stats.paths, cfg)
+    outcome = compute(doc, cfg.gates_sha256, citer)
+    recomputed_findings = [(f["id"], f["final"], f["downgrade_reason"]) for f in outcome.findings]
+    stored_findings = [(f["id"], f["final"], f["downgrade_reason"]) for f in doc["findings"]]
+    if (
+        outcome.verdict != doc["verdict"]
+        or outcome.reasons != doc["verdict_reasons"]
+        or outcome.warnings != doc["warnings"]
+        or recomputed_findings != stored_findings
+    ):
+        detail = "; ".join(outcome.reasons[:3])
+        problems.append(
+            f"recomputed verdict {outcome.verdict} does not match the stored {doc['verdict']}"
+            + (f" ({detail})" if detail else "")
+            + " -- the verdict is stale or was edited"
+        )
+    if problems:
+        return stale(*problems)
+    return CheckResult(doc["verdict"] == "PASS", patch, doc["verdict"], [])
+
+
+def check(
+    cwd: Path,
+    staged: bool = False,
+    base: Optional[str] = None,
+    ref: Optional[str] = None,
+) -> int:
+    """`vs verdict check`: 0 when a valid PASS exists for the current patch-id, else 2."""
+    try:
+        root = patchid.repo_toplevel(cwd)
+        binding, _ = patchid.compute(root, staged=staged, base=base, head=ref or "HEAD")
+        result = verify(root, binding)
+    except patchid.PatchIdError as exc:
+        sys.stderr.write(f"vs verdict check: INCONCLUSIVE: {exc.message}\n")
+        if exc.hint:
+            sys.stderr.write(f"vs verdict check: hint: {exc.hint}\n")
+        return EXIT_INCONCLUSIVE
+    except (ConfigError, jsonschema_lite.SchemaError) as exc:
+        _config_exit(exc, "verdict check")
+        return EXIT_INCONCLUSIVE
+    if result.ok:
+        print(f"verdict: PASS (patch-id {result.patch_id})")
+        return EXIT_PASS
+    if result.problems:
+        print(f"verdict: INCONCLUSIVE -- no valid verdict for patch-id {result.patch_id}")
+        for p in result.problems:
+            print(f"  - {p}")
+        print("  next: vs gate --full && vs review --prepare, run the verifier, then vs verdict record --from <findings.json>")
+    else:
+        print(f"verdict: INCONCLUSIVE -- the recorded verdict for patch-id {result.patch_id} is {result.verdict}, not PASS")
+    return EXIT_INCONCLUSIVE

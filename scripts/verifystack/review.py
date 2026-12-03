@@ -1,0 +1,109 @@
+"""`vs review --prepare`: the verifier brief (design v0.5 §3.3 R1).
+
+The brief holds only base, head, scope, the `vs diff` command, the evidence paths, the
+required tier, the output schema and, when bound, the threat model. It never holds diff
+text or an author summary: the verifier derives the diff itself and echoes the patch-id
+it computed. The headless runner (`vs review --runner`) is slice S5.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Optional
+
+from . import findings, jsonschema_lite, patchid, verdict
+
+BRIEF_SCHEMA = "verifystack/brief@1"
+
+
+def _display(path: Path, root: Path) -> str:
+    try:
+        return path.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        return path.resolve().as_posix()
+
+
+def prepare(cwd: Path, staged: bool = False, base: Optional[str] = None, threat_model: Optional[str] = None) -> int:
+    try:
+        root = patchid.repo_toplevel(cwd)
+        binding, _ = patchid.compute(root, staged=staged, base=base)
+        cfg = verdict.load_config(root)
+        findings.load_schema(findings.SCHEMA_FILE)  # the brief points at it: it must be usable
+        stats = verdict.diff_stats(root, binding)
+        tier, tier_reasons = verdict.required_tier(stats, cfg)
+        tm_text = None
+        tm_sha = None
+        if threat_model is not None:
+            tm_path = Path(threat_model)
+            if not tm_path.is_absolute():
+                tm_path = Path(cwd) / tm_path
+            try:
+                raw = tm_path.read_bytes()
+            except OSError as exc:
+                raise verdict.ConfigError(f"cannot read threat model {threat_model}: {exc.strerror or exc}") from exc
+            tm_sha = hashlib.sha256(raw).hexdigest()
+            tm_text = raw.decode("utf-8", "replace").strip()
+    except (patchid.PatchIdError, verdict.ConfigError, jsonschema_lite.SchemaError) as exc:
+        sys.stderr.write(f"vs review: config error: {getattr(exc, 'message', exc)}\n")
+        hint = getattr(exc, "hint", "")
+        if hint:
+            sys.stderr.write(f"vs review: hint: {hint}\n")
+        return verdict.EXIT_CONFIG
+
+    kit = findings.kit_dir()
+    vs_cmd = "python3 " + _display(kit / "scripts" / "vs.py", root)
+    scope_arg = "--staged" if binding.scope == "staged" else f"--base {binding.base_sha}"
+    evidence = list(cfg.evidence_paths) + [(verdict.RUN_DIR / binding.patch_id).as_posix() + "/"]
+    lines = [
+        "# verifystack verifier brief",
+        "",
+        f"Procedure and output contract: `{_display(kit / 'templates' / 'verifier-brief.md', root)}`.",
+        f"Output: one JSON document valid against `{_display(findings.schema_path(findings.SCHEMA_FILE), root)}`.",
+        "",
+        f"- scope: {binding.scope}",
+        f"- base: {binding.base_ref} {binding.base_sha or '(empty tree)'}",
+        f"- head: {binding.head or 'index tree ' + binding.head_tree}",
+        f"- derive the diff yourself: `{vs_cmd} diff {scope_arg}`",
+        f"- echo the patch-id you compute: `{vs_cmd} patch-id {scope_arg}`",
+        f"- evidence paths (citable besides the diff): {', '.join(evidence)}",
+        f"- required verifier tier: {tier}" + (f" ({'; '.join(tier_reasons)})" if tier_reasons else ""),
+        "- Windows: use `py -3` instead of `python3`.",
+    ]
+    if tm_text is not None:
+        lines += [
+            "",
+            f"## Threat model (sha256 {tm_sha})",
+            "",
+            "Set `in_threat_model: false` on any finding outside it; such findings count as PLAUSIBLE at most.",
+            "",
+            tm_text,
+        ]
+    run = verdict.run_dir(root, binding.patch_id)
+    run.mkdir(parents=True, exist_ok=True)
+    brief_md = run / "brief.md"
+    with open(str(brief_md), "w", encoding="utf-8", newline="\n") as fh:
+        fh.write("\n".join(lines) + "\n")
+    meta = {
+        "schema": BRIEF_SCHEMA,
+        "patch_id": binding.patch_id,
+        "scope": binding.scope,
+        "base": {"ref": binding.base_ref, "sha": binding.base_sha},
+        "head": binding.head,
+        "head_tree": binding.head_tree,
+        "required_tier": tier,
+        "required_tier_reasons": tier_reasons,
+        "evidence_paths": evidence,
+        "threat_model_sha256": tm_sha,
+    }
+    tmp = run / "brief.json.tmp"
+    with open(str(tmp), "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(json.dumps(meta, indent=2, sort_keys=True) + "\n")
+    os.replace(str(tmp), str(run / "brief.json"))
+    print(f"brief: {brief_md.relative_to(root).as_posix()}")
+    print(f"patch-id: {binding.patch_id}")
+    print(f"required tier: {tier}")
+    return verdict.EXIT_PASS

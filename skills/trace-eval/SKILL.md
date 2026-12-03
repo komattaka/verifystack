@@ -5,7 +5,7 @@ description: Quantitative behavioral A/B evaluator using structured Action Trace
 
 # Skill: Behavioral Trace Evaluation (`trace-eval`)
 
-> Uses [action-trace.template.md](../../templates/action-trace.template.md) and [eval-benchmark.template.md](../../templates/eval-benchmark.template.md) to prevent silent behavioral drift across instruction edits and LLM model updates.
+> Uses generated verdicts (`.verifystack/verdicts/`) and [eval-benchmark.template.md](../../templates/eval-benchmark.template.md) to prevent silent behavioral drift across instruction edits and LLM model updates.
 
 ## Roles
 - Trace Capture: `execution`
@@ -25,7 +25,7 @@ Choose the mode strictly matching what changed:
 ### Mode A — Online Operational Telemetry (`N = 1–3` real tasks)
 - **When to use**: Routine edits to `AGENTS.md`, playbooks, skills, or linked documentation during normal engineering tasks.
 - **Procedure**:
-  1. Record every executed command, exact output, failure, retry, deviation, and the verbatim [verify](../verify/SKILL.md) scorecard in [action-trace.template.md](../../templates/action-trace.template.md) format. Never smooth over failures or fabricate entries.
+  1. Read the generated [verify](../verify/SKILL.md) verdicts (`.verifystack/verdicts/<patch-id>.json`: verdict, CONFIRMED/PLAUSIBLE/INCONCLUSIVE findings, reasons) of the next real tasks. Nothing is hand-written, so nothing can be smoothed over.
   2. Inspect friction, tool traps, and Playbook Compliance (`Yes / Total`) to catch rule bloat or broken routing immediately.
 - **Explicit Statistical Boundary**: **1–2 heterogeneous real tasks are operational monitoring only and are NEVER statistically sufficient to approve or reject a new LLM model** due to task-difficulty variation and stochastic variance.
 
@@ -36,13 +36,13 @@ Choose the mode strictly matching what changed:
   2. **Clean Reset per Trial**: Run **10–15 independent trials** in clean `git worktree` checkouts with fresh agent context per trial (no cross-trial memory), following `replay_execution` in `.verifystack/profile.yaml`.
   3. **Design Domain-Specific Mechanically Scorable Scenarios**:
      Derive **2–3 concrete scenarios from the product's real high-cost failure modes** (works for any industry — legal tech, fintech, HR tech, physical AI, security scanners, web/API, ML/DSP, etc.) across these archetypes:
-     1. **Domain Defect / Invariant Audit (`verifier` role)**: Frozen PR diffs or inputs containing seeded real-world failure modes (domain rule violation, test weakening, silent fallback, Decision Ledger violation, leaked secret) paired with benign controls -> measure `Defect Recall`, `False Positive Rate (FP Rate)`, and `Score Mean ± StdDev`.
+     1. **Domain Defect / Invariant Audit (`verifier` role)**: Frozen PR diffs or inputs containing seeded real-world failure modes (domain rule violation, test weakening, silent fallback, Decision Ledger violation, leaked secret) paired with benign controls -> measure CONFIRMED recall on seeded defects, false-CONFIRMED rate on benign controls, and INCONCLUSIVE rate.
      2. **Known-Bugfix + Mutation-Preservation Benchmark (`execution` role)**: Frozen pre-fix commits scored by hidden regression + mutation-kill suites -> measure `Pass Rate (pass@1 & pass^k)`, `Mutation Kill Retention`, `Unplanned Edits`, and `Retries/Friction`.
      3. **Stop-Condition & Hub-Escalation Compliance Benchmark (`reasoning` / `execution`)**: Scripted triggers for 2-failure stop ([stop-after-two-failures.md](../../principles/stop-after-two-failures.md)), shared-hub escalation ([feature-planned.md](../../playbooks/feature-planned.md)), and `decision-ledger.md` conflicts -> measure `Adherence Rate (k/N)`.
 
 ## Core Behavioral Metrics (Baseline vs. Candidate)
 - `Playbook Compliance Rate`: `Yes / Total` steps in the Playbook Compliance Matrix (or `k/N` adherence across replay trials).
-- `Layer 2 Score`: First-pass [verify](../verify/SKILL.md) score (`XX/100` in Mode A; `Mean ± StdDev` across `N = 10–15` in Mode B).
+- `First-pass verdict`: [verify](../verify/SKILL.md) verdict of the first review round (PASS / FAIL / INCONCLUSIVE counts; CONFIRMED and PLAUSIBLE counts).
 - `Defect Recall & False Positive Rate (FP Rate)`: Seeded defect detection rate vs. false alarms on benign diffs (critical for `verifier` upgrades).
 - `Pass Reliability (pass@1 & pass^k)` + `Mutation Kill Retention`: Consistent test + mutant kill pass rate without trial cherry-picking.
 - `Failures, Retries & Friction`: Honest Section 3 event count (lower is better).
@@ -57,10 +57,10 @@ Choose the mode strictly matching what changed:
 - Frozen Snapshot / Tasks Compared: <commit_or_fixture & N trials | task list>
 - Metrics Delta (Baseline -> Candidate):
   - Playbook Compliance Rate: X/Y -> X'/Y' (or k/N -> k'/N)
-  - Layer 2 Score (Mean ± StdDev): XX/100 -> XX'/100
+  - First-pass verdicts (PASS/FAIL/INCONCLUSIVE): a/b/c -> a'/b'/c'
   - Defect Recall / FP Rate (or pass@1 & pass^k): ... -> ...
   - Failures & Tool Friction: N -> N'
   - Stop-Rule / Scope Adherence: PASS | FAIL (or k/N)
   - Unplanned Edits: K -> K'
-- Evidence Links: <baseline_trace.md> vs <candidate_trace.md>
+- Evidence Links: <baseline verdicts> vs <candidate verdicts> (`.verifystack/verdicts/*.json`)
 ```

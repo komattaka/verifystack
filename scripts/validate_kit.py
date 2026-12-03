@@ -9,6 +9,7 @@ Verifies:
 4. playbooks/, skills/, principles/ never hardcode concrete commercial model IDs.
 5. principles/*.md and skills/*/SKILL.md contain required YAML frontmatter keys.
 6. All Python scripts and templates pass py_compile.
+7. schemas/*.json parse and use only the keywords jsonschema_lite supports.
 """
 
 from __future__ import annotations
@@ -156,6 +157,26 @@ def check_python_compile(kit_root: Path) -> list[str]:
     return errors
 
 
+REQUIRED_SCHEMAS = ("findings.schema.json", "verdict.schema.json")
+
+
+def check_schemas(kit_root: Path) -> list[str]:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from verifystack import jsonschema_lite
+
+    errors: list[str] = []
+    schemas_dir = kit_root / "schemas"
+    for name in REQUIRED_SCHEMAS:
+        if not (schemas_dir / name).is_file():
+            errors.append(f"schemas/{name} is missing")
+    for schema_file in sorted(schemas_dir.glob("*.json")) if schemas_dir.is_dir() else []:
+        try:
+            jsonschema_lite.load_schema(schema_file)
+        except jsonschema_lite.SchemaError as exc:
+            errors.append(f"{schema_file.relative_to(kit_root)}: {exc}")
+    return errors
+
+
 def validate_kit(kit_root: Path) -> tuple[bool, list[str]]:
     errors: list[str] = []
     errors.extend(check_router_budget(kit_root))
@@ -164,6 +185,7 @@ def validate_kit(kit_root: Path) -> tuple[bool, list[str]]:
     errors.extend(check_no_hardcoded_models(kit_root))
     errors.extend(check_frontmatter_schemas(kit_root))
     errors.extend(check_python_compile(kit_root))
+    errors.extend(check_schemas(kit_root))
     return len(errors) == 0, errors
 
 

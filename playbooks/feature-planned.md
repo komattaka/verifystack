@@ -18,10 +18,10 @@ Multi-module features, shared hub contract edits (schemas, global types, API con
 2. Write a concise 1-page plan with explicit **Completion Gates** and **Stop Conditions** (list exact Verification commands).
 3. If 2+ viable architectures exist without clear precedence, either present the fork to the user or run a bounded [arena](../skills/arena/SKILL.md) bake-off in isolated workspaces.
 4. Implement step-by-step, keeping diffs surgical and updating contract tests alongside each boundary change.
-5. Run [clean-diff](../skills/clean-diff/SKILL.md) and full [verify](../skills/verify/SKILL.md) (Layer 1 + Layer 2 across all 5 criteria).
+5. Run [clean-diff](../skills/clean-diff/SKILL.md) and full [verify](../skills/verify/SKILL.md) (Layer 1, independent verifier findings, code-computed verdict).
 
 ## Exit Gate
-- All plan Completion Gates verified **Measured**, Decision Ledger updated if a new human decision (`D-XXX`) was made, optional retrospective log captured via [action-trace.template.md](../templates/action-trace.template.md), and [ship.md](ship.md) passes.
+- All plan Completion Gates verified **Measured**, Decision Ledger updated if a new human decision (`D-XXX`) was made, and [ship.md](ship.md) passes.
 
 ## Stop Conditions
 - Any plan Stop Condition triggers, 2 consecutive gate failures occur, or new design decisions outside the plan arise.

@@ -1,0 +1,179 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "verifystack/verdict@1",
+  "title": "verifystack verdict",
+  "description": "Code output of `vs verdict record`, bound to one patch-id. `vs verdict check` recomputes it (design v0.5 §3.2, §4).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema", "kit_version", "patch_id", "scope", "base", "head", "head_tree", "branch", "diff",
+    "required_tier", "required_tier_reasons", "cross_family_required", "author", "verifier", "runner",
+    "round", "threat_model_sha256", "layer1", "findings_document", "verifier_patch_id", "coverage",
+    "findings", "summary", "verdict", "verdict_reasons", "warnings", "created_at"
+  ],
+  "properties": {
+    "schema": {"const": "verifystack/verdict@1"},
+    "kit_version": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"},
+    "patch_id": {"type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64}|empty)$"},
+    "scope": {"enum": ["range", "staged"]},
+    "base": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ref", "sha"],
+      "properties": {
+        "ref": {"type": "string", "minLength": 1},
+        "sha": {"type": ["string", "null"], "pattern": "^[0-9a-f]{40,64}$"}
+      }
+    },
+    "head": {"type": ["string", "null"], "pattern": "^[0-9a-f]{40,64}$"},
+    "head_tree": {"type": "string", "pattern": "^[0-9a-f]{40,64}$"},
+    "branch": {"type": ["string", "null"]},
+    "diff": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["files", "added", "deleted", "paths"],
+      "properties": {
+        "files": {"type": "integer", "minimum": 0},
+        "added": {"type": "integer", "minimum": 0},
+        "deleted": {"type": "integer", "minimum": 0},
+        "paths": {"type": "array", "items": {"type": "string", "minLength": 1}}
+      }
+    },
+    "required_tier": {"enum": ["light", "standard", "high"]},
+    "required_tier_reasons": {"type": "array", "items": {"type": "string"}},
+    "cross_family_required": {"type": "boolean"},
+    "author": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tool", "model", "model_family", "tier"],
+      "properties": {
+        "tool": {"type": "string", "minLength": 1},
+        "model": {"type": "string", "minLength": 1},
+        "model_family": {"type": "string", "minLength": 1},
+        "tier": {"enum": ["light", "standard", "high"]}
+      }
+    },
+    "verifier": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tool", "model", "model_family", "tier", "context", "isolation", "attested_by"],
+      "properties": {
+        "tool": {"type": ["string", "null"]},
+        "model": {"type": ["string", "null"]},
+        "model_family": {"type": ["string", "null"]},
+        "tier": {"enum": ["light", "standard", "high", null]},
+        "context": {"enum": ["fresh", "unattested"]},
+        "isolation": {"type": "string", "minLength": 1},
+        "attested_by": {"enum": ["vs", "self"]}
+      }
+    },
+    "runner": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["exit", "status", "outcome"],
+      "properties": {
+        "exit": {"type": ["integer", "null"]},
+        "status": {"type": ["string", "null"]},
+        "outcome": {"enum": ["ok", "refused", "denied", "error", "unparseable"]}
+      }
+    },
+    "round": {"type": ["integer", "null"], "minimum": 1},
+    "threat_model_sha256": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+    "layer1": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["schema", "patch_id", "scope", "tier", "gates_sha256", "clean_tree", "passed", "results", "static"],
+      "properties": {
+        "schema": {"const": "verifystack/layer1@1"},
+        "patch_id": {"type": "string"},
+        "scope": {"enum": ["range", "staged"]},
+        "tier": {"enum": ["fast", "full"]},
+        "gates_sha256": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+        "clean_tree": {"type": "boolean"},
+        "passed": {"type": "boolean"},
+        "results": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["command", "exit", "tests_ran", "passed"],
+            "properties": {
+              "command": {"type": "array", "items": {"type": "string"}},
+              "exit": {"type": ["integer", "null"]},
+              "tests_ran": {"type": ["integer", "null"], "minimum": 0},
+              "passed": {"type": "boolean"}
+            }
+          }
+        },
+        "static": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "passed", "detail"],
+            "properties": {
+              "name": {"type": "string"},
+              "passed": {"type": "boolean"},
+              "detail": {"type": "string"}
+            }
+          }
+        }
+      }
+    },
+    "findings_document": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["valid", "errors", "sha256"],
+      "properties": {
+        "valid": {"type": "boolean"},
+        "errors": {"type": "array", "items": {"type": "string"}},
+        "sha256": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"}
+      }
+    },
+    "verifier_patch_id": {"type": ["string", "null"]},
+    "coverage": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["paths_reviewed", "categories_checked"],
+      "properties": {
+        "paths_reviewed": {"type": "array", "items": {"type": "string"}},
+        "categories_checked": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "status", "final", "category", "root_cause", "path", "line", "scenario", "downgrade_reason"],
+        "properties": {
+          "id": {"type": "string"},
+          "status": {"enum": ["CONFIRMED", "PLAUSIBLE"]},
+          "final": {"enum": ["CONFIRMED", "PLAUSIBLE", "INCONCLUSIVE"]},
+          "category": {"enum": ["correctness", "contract", "decision", "test_integrity", "hygiene_security"]},
+          "root_cause": {"type": "string"},
+          "path": {"type": ["string", "null"]},
+          "line": {"type": ["integer", "null"]},
+          "scenario": {"type": "string"},
+          "repro": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["command", "exit", "output_excerpt"],
+            "properties": {
+              "command": {"type": "string"},
+              "exit": {"type": "integer"},
+              "output_excerpt": {"type": "string"}
+            }
+          },
+          "in_threat_model": {"type": "boolean"},
+          "downgrade_reason": {"type": ["string", "null"]}
+        }
+      }
+    },
+    "summary": {"type": ["string", "null"]},
+    "verdict": {"enum": ["PASS", "FAIL", "INCONCLUSIVE"]},
+    "verdict_reasons": {"type": "array", "items": {"type": "string"}},
+    "warnings": {"type": "array", "items": {"type": "string"}},
+    "created_at": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"}
+  }
+}
