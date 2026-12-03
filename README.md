@@ -6,6 +6,8 @@
 [![CI](https://github.com/komattaka/verifystack/actions/workflows/ci.yml/badge.svg)](https://github.com/komattaka/verifystack/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
+Current version: **v0.5.0 "fusion"** (design: [docs/design/v0.5-fusion.md](docs/design/v0.5-fusion.md)).
+
 ---
 
 ## Why `verifystack`?
@@ -49,7 +51,7 @@ flowchart LR
 | [schemas/](schemas/findings.schema.json) | `verifystack/findings@1` (verifier output) and `verifystack/verdict@1` (code output) | JSON Schema subset checked by `jsonschema_lite.py`; verdicts stay local and git-ignored by default |
 | [scripts/init_project.py](scripts/init_project.py) | Harness-agnostic project onboarding CLI | Auto-detects stack/commands/hubs & emits tailored onboarding brief |
 | [scripts/validate_kit.py](scripts/validate_kit.py) | Self-integrity validator (zero third-party deps) | Checks line budget, broken links, profile parity, zero leaked model IDs |
-| [scripts/vs.py](scripts/vs.py) | v0.5 portable core (in progress; installed to `.verifystack/scripts/`) | `vs patch-id`, `vs diff` (pinned diff, `git patch-id --verbatim`), `vs gate --fast\|--full`, `vs review --prepare\|--runner`, `vs verdict record\|check`, `vs status`, `vs hooks install\|uninstall\|status`, `vs hook pre-commit\|pre-push`, `vs ci`, `vs revert-check --test-cmd ARGV` (new tests must fail on the base code); exit 0 PASS, 1 FAIL, 2 INCONCLUSIVE, 3 config error |
+| [scripts/vs.py](scripts/vs.py) | v0.5 portable core (installed to `.verifystack/scripts/`) | `vs patch-id`, `vs diff` (pinned diff, `git patch-id --verbatim`), `vs gate --fast\|--full`, `vs review --prepare\|--runner`, `vs verdict record\|check`, `vs status`, `vs hooks install\|uninstall\|status`, `vs hook pre-commit\|pre-push`, `vs ci`, `vs revert-check --test-cmd ARGV` (new tests must fail on the base code); exit 0 PASS, 1 FAIL, 2 INCONCLUSIVE, 3 config error |
 
 ---
 
