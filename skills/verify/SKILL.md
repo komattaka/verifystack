@@ -20,12 +20,16 @@ description: Use before shipping any change. Runs the Layer 1 gate, has an indep
 2. **Brief.** `vs review --prepare [--threat-model FILE]` writes `.verifystack/run/<patch-id>/brief.md`:
    base, head, scope, the `vs diff` command, evidence paths, the required tier. It holds no
    diff text and no author summary. Never add either when you hand it to the verifier.
-3. **Verifier.** Give the verifier only the brief. It follows
+3. **Verifier.** Preferred: `vs review --runner --author-tool T --author-model M --author-tier TIER`
+   launches the headless verifier from `gates.json` `verdict.runner` (examples in `adapters/<tool>/runner.json`)
+   in a disposable worktree and records the verdict as `attested_by: vs`, which the `high` tier requires
+   ([independent-verifier.md](../../principles/independent-verifier.md)). Otherwise give an in-session
+   verifier (`verifystack-verifier`) only the brief. It follows
    [verifier-brief.md](../../templates/verifier-brief.md), derives the diff itself, echoes the
    patch-id it computed, and returns one findings JSON document
    ([findings.schema.json](../../schemas/findings.schema.json)). There is no small-change skip:
    a small change gets a cheaper verifier tier, never no verifier.
-4. **Verdict.** `vs verdict record --from findings.json --author-tool T --author-model M --author-tier TIER`
+4. **Verdict.** For the in-session path, `vs verdict record --from findings.json --author-tool T --author-model M --author-tier TIER`
    validates the findings and writes `.verifystack/verdicts/<patch-id>.json` with
    `attested_by: self`. `vs verdict check` exits 0 only for a valid PASS on the current patch-id.
 

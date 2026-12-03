@@ -1,0 +1,536 @@
+"""`vs review --runner`: the independent headless verifier (design v0.5 §2, §3.3 R1-R3, S5).
+
+The core launches the configured verifier process itself, in a disposable detached
+worktree at the bound code state, hands it the brief (never diff text, never an author
+summary), and reads its output with a fail-closed extractor. Only this path may record
+``attested_by: vs``: the author context never relays the findings.
+
+``gates.json`` ``verdict.runner`` (examples in ``adapters/<tool>/runner.json``)::
+
+    {"tool": "claude-code", "argv": ["claude", "-p", "--model", "{model}", ...],
+     "extract": "claude-json", "stdin": "brief", "model_family": "claude",
+     "tiers": {"light": {"model": "haiku", "effort": "low"}, ...},
+     "timeout_seconds": 1800, "isolation": "worktree+tools-allowlist"}
+
+Placeholders in ``argv``: ``{worktree}``, ``{schema}`` (findings schema path),
+``{schema_json}`` (its content), ``{model}``, ``{effort}``, ``{prompt}`` (the full brief
+text) and ``{last_message}`` (a file outside both trees the tool writes its last message
+to). An unknown placeholder is a configuration error.
+
+Every way the run can go wrong ends INCONCLUSIVE, never PASS: a non-zero or unknown exit,
+a timeout, a refusal, a denied action, output no extractor can parse, or any change to
+the author tree during the run. Honest limit (R3): the core cannot stop a non-sandboxed
+verifier from writing outside the worktree or using the network; it detects writes to
+the author tree and fails closed.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from . import findings, jsonschema_lite, patchid, review, verdict
+
+EXTRACTORS = ("raw", "claude-json", "codex-last-message", "agy-json", "grok-json")
+RUNNER_KEYS = ("tool", "argv", "extract", "stdin", "model_family", "tiers", "timeout_seconds", "isolation")
+PLACEHOLDERS = ("worktree", "schema", "schema_json", "model", "effort", "prompt", "last_message")
+DEFAULT_TIMEOUT = 1800
+_PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+_STRIP_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY")
+VS_RELPATH = Path(".verifystack") / "scripts" / "vs.py"
+
+
+# --------------------------------------------------------------------------- configuration
+
+
+@dataclass
+class RunnerConfig:
+    tool: str
+    argv: List[str]
+    extract: str
+    stdin: str = "brief"
+    model_family: Optional[str] = None
+    tiers: Dict[str, Dict[str, str]] = field(default_factory=dict)
+    timeout_seconds: int = DEFAULT_TIMEOUT
+    isolation: str = "worktree"
+
+
+def _err(message: str) -> verdict.ConfigError:
+    return verdict.ConfigError(
+        f"gates.json verdict.runner: {message}",
+        "see adapters/<tool>/runner.json for a working example",
+    )
+
+
+def _non_empty_str(value: object, key: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise _err(f"{key} must be a non-empty string")
+    return value.strip()
+
+
+def parse_runner(raw: object) -> RunnerConfig:
+    """Validate ``verdict.runner``; anything unexpected is a configuration error."""
+    if raw is None:
+        raise verdict.ConfigError(
+            "gates.json verdict.runner is not configured",
+            "copy the object from adapters/<tool>/runner.json into .verifystack/gates.json verdict.runner",
+        )
+    if not isinstance(raw, dict):
+        raise _err("must be an object")
+    unknown = sorted(str(k) for k in raw if k not in RUNNER_KEYS)
+    if unknown:
+        raise _err(f"unknown key(s) {unknown} (allowed: {list(RUNNER_KEYS)})")
+    tool = _non_empty_str(raw.get("tool"), "tool")
+    argv = raw.get("argv")
+    if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv) or not argv[0].strip():
+        raise _err("argv must be a non-empty list of strings")
+    for token in argv:
+        for name in _PLACEHOLDER.findall(token):
+            if name not in PLACEHOLDERS:
+                raise _err(f"unknown placeholder {{{name}}} in argv (allowed: {list(PLACEHOLDERS)})")
+    extract = raw.get("extract")
+    if extract not in EXTRACTORS:
+        raise _err(f"extract must be one of {list(EXTRACTORS)}")
+    stdin = raw.get("stdin", "brief")
+    if stdin not in ("brief", "none"):
+        raise _err("stdin must be 'brief' or 'none'")
+    family = raw.get("model_family")
+    if family is not None:
+        family = _non_empty_str(family, "model_family")
+    tiers: Dict[str, Dict[str, str]] = {}
+    raw_tiers = raw.get("tiers", {})
+    if not isinstance(raw_tiers, dict):
+        raise _err("tiers must be an object")
+    for name, spec in raw_tiers.items():
+        if name not in verdict.TIERS:
+            raise _err(f"tiers has unknown tier {name!r} (allowed: {list(verdict.TIERS)})")
+        if not isinstance(spec, dict) or set(spec) - {"model", "effort"} or "model" not in spec:
+            raise _err(f"tiers.{name} must be an object with model and optional effort")
+        tiers[name] = {k: _non_empty_str(v, f"tiers.{name}.{k}") for k, v in spec.items()}
+    timeout = raw.get("timeout_seconds", DEFAULT_TIMEOUT)
+    if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
+        raise _err("timeout_seconds must be a positive integer")
+    isolation = _non_empty_str(raw.get("isolation", "worktree"), "isolation")
+    return RunnerConfig(tool, list(argv), extract, stdin, family, tiers, timeout, isolation)
+
+
+def load_runner(repo_root: Path) -> RunnerConfig:
+    verdict.load_config(repo_root)  # validates the whole verdict section first
+    path = repo_root / patchid.GATES_RELPATH
+    data = json.loads(path.read_bytes().decode("utf-8-sig")) if path.is_file() else {}
+    return parse_runner((data.get("verdict") or {}).get("runner"))
+
+
+def render_argv(template: List[str], values: Dict[str, Optional[str]]) -> List[str]:
+    """Substitute placeholders. A placeholder whose value is unknown is a config error."""
+    out: List[str] = []
+    for token in template:
+
+        def sub(match: "re.Match[str]") -> str:
+            name = match.group(1)
+            value = values.get(name)
+            if value is None:
+                raise _err(f"argv uses {{{name}}} but no value is configured (set verdict.runner.tiers)")
+            return value
+
+        out.append(_PLACEHOLDER.sub(sub, token))
+    if out[0] in ("python", "python3") and sys.executable:
+        out[0] = sys.executable  # same interpreter resolution as the Layer 1 gate
+    return out
+
+
+# --------------------------------------------------------------------------- extractors
+
+
+@dataclass
+class Extraction:
+    findings_raw: Optional[bytes]
+    status: Optional[str]
+    outcome: str  # ok | refused | denied | error | unparseable
+    detail: str = ""
+
+
+def _json_object(raw: bytes) -> Optional[Dict[str, Any]]:
+    try:
+        data = json.loads(raw.decode("utf-8-sig").strip(), parse_constant=findings._reject_constant)
+    except (UnicodeDecodeError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _dump(obj: Dict[str, Any]) -> bytes:
+    return (json.dumps(obj, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def _unparseable(detail: str, status: Optional[str] = None) -> Extraction:
+    return Extraction(None, status, "unparseable", detail)
+
+
+def extract(kind: str, exit_code: Optional[int], stdout: bytes, stderr: bytes, last_message: Optional[bytes]) -> Extraction:
+    """Read the verifier's findings from a tool's output. Fails closed on anything unknown.
+
+    Every extractor requires exit 0: any other exit code (including an undocumented one,
+    a signal, or a timeout) is an error. Then:
+
+    - ``raw``: stdout is exactly one findings JSON object.
+    - ``claude-json``: ``claude -p --output-format json --json-schema``: an object with
+      ``type: result``, ``subtype: success``, ``is_error: false``, no
+      ``permission_denials``, and a ``structured_output`` object (absent = refused).
+    - ``codex-last-message``: the ``--output-last-message`` file is one JSON object.
+    - ``agy-json``: ``agy -p --output-format json --json-schema``: ``status`` must be
+      ``SUCCESS`` (it exits 0 on a denied action, so the status and a stderr denial
+      notice are checked) and ``structured_output`` an object.
+    - ``grok-json``: the output contract is undocumented, so only a top-level object that
+      is itself a findings document (``schema: verifystack/findings@1``) is accepted.
+    """
+    if exit_code != 0:
+        return Extraction(None, None, "error", f"runner exit {exit_code} (only 0 is accepted)")
+    if kind == "raw":
+        obj = _json_object(stdout)
+        if obj is None:
+            return _unparseable("stdout is not exactly one JSON object")
+        return Extraction(_dump(obj), "ok", "ok")
+    if kind == "codex-last-message":
+        if not last_message or not last_message.strip():
+            return _unparseable("the --output-last-message file is missing or empty")
+        obj = _json_object(last_message)
+        if obj is None:
+            return _unparseable("the last message is not exactly one JSON object")
+        return Extraction(_dump(obj), "ok", "ok")
+    if kind == "claude-json":
+        env = _json_object(stdout)
+        if env is None:
+            return _unparseable("stdout is not one JSON result object")
+        status = env.get("subtype") if isinstance(env.get("subtype"), str) else None
+        if env.get("type") != "result":
+            return _unparseable(f"unexpected result type {env.get('type')!r}", status)
+        if env.get("is_error") is not False or status != "success":
+            return Extraction(None, status, "error", f"is_error={env.get('is_error')!r} subtype={status!r}")
+        denials = env.get("permission_denials")
+        if denials:  # an action the verifier needed was denied: the review may be incomplete
+            return Extraction(None, "permission_denials", "denied", f"{len(denials)} permission denial(s)")
+        structured = env.get("structured_output")
+        if not isinstance(structured, dict):
+            return Extraction(None, status, "refused", "no structured_output (the run declined or failed the schema)")
+        return Extraction(_dump(structured), status, "ok")
+    if kind == "agy-json":
+        env = _json_object(stdout)
+        if env is None:
+            return _unparseable("stdout is not one JSON envelope")
+        status = env.get("status") if isinstance(env.get("status"), str) else None
+        if status != "SUCCESS":
+            low = (status or "").lower()
+            if "deni" in low or low in ("waiting",):
+                return Extraction(None, status, "denied", f"status {status!r}")
+            return Extraction(None, status, "error", f"status {status!r} (only SUCCESS is accepted)")
+        if b"denied" in stderr.lower():  # soft-denied actions exit 0 and print a notice on stderr
+            return Extraction(None, status, "denied", "stderr reports a denied action")
+        structured = env.get("structured_output")
+        if not isinstance(structured, dict):
+            return Extraction(None, status, "refused", "no structured_output object")
+        return Extraction(_dump(structured), status, "ok")
+    if kind == "grok-json":
+        obj = _json_object(stdout)
+        if obj is None or obj.get("schema") != findings.SCHEMA_ID:
+            return _unparseable("grok output contract is undocumented: only a bare findings document is accepted")
+        return Extraction(_dump(obj), "ok", "ok")
+    return _unparseable(f"unknown extractor {kind!r}")
+
+
+# --------------------------------------------------------------------------- git helpers
+
+
+def _git(root: Path, *args: str, nohooks: Optional[Path] = None) -> subprocess.CompletedProcess:
+    pre: List[str] = []
+    if nohooks is not None:
+        pre = ["-c", f"core.hooksPath={nohooks.as_posix()}"]
+    env = patchid._real_env()
+    for key in _STRIP_ENV:
+        env.pop(key, None)
+    return patchid._run(["git", *pre, *args], root, env)
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def tree_snapshot(root: Path) -> str:
+    """A digest of the author tree: HEAD, the index, and the content of every changed path."""
+    parts: List[bytes] = []
+    for args in (
+        ("rev-parse", "--verify", "--quiet", "HEAD"),
+        ("ls-files", "--stage", "-z"),
+        ("status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--ignore-submodules=none"),
+    ):
+        proc = _git(root, *args)
+        parts.append(b"\0".join([args[0].encode(), str(proc.returncode).encode(), proc.stdout]))
+        if args[0] == "status":
+            for entry in proc.stdout.split(b"\0"):
+                rel = entry[3:].decode("utf-8", "surrogateescape") if len(entry) > 3 else ""
+                if not rel:
+                    continue
+                path = root / rel
+                try:
+                    content = path.read_bytes() if path.is_file() else b"<not a file>"
+                except OSError:
+                    content = b"<unreadable>"
+                parts.append(entry + b"\0" + _sha(content).encode())
+    return _sha(b"\n".join(parts))
+
+
+class DisposableWorktree:
+    """A detached worktree at ``commit`` whose files and index equal ``tree``. Hooks never run."""
+
+    def __init__(self, root: Path, commit: str, tree: str) -> None:
+        self.root = root
+        self.tmp = Path(tempfile.mkdtemp(prefix="verifystack-runner-"))
+        self.path = self.tmp / "wt"
+        self.nohooks = self.tmp / "nohooks"
+        self.nohooks.mkdir()
+        self.added = False
+        try:
+            proc = _git(root, "worktree", "add", "--detach", "--no-checkout", str(self.path), commit, nohooks=self.nohooks)
+            if proc.returncode != 0:
+                raise verdict.ConfigError(
+                    "cannot create the disposable worktree: " + proc.stderr.decode("utf-8", "replace").strip()
+                )
+            self.added = True
+            proc = _git(self.path, "read-tree", "--reset", "-u", tree, nohooks=self.nohooks)
+            if proc.returncode != 0:
+                raise verdict.ConfigError(
+                    "cannot check out the bound tree in the worktree: " + proc.stderr.decode("utf-8", "replace").strip()
+                )
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> List[str]:
+        """Remove the worktree we created (by its path) and our own temp dir. Returns warnings."""
+        warnings: List[str] = []
+        if self.added:
+            proc = _git(self.root, "worktree", "remove", "--force", str(self.path), nohooks=self.nohooks)
+            if proc.returncode != 0:
+                warnings.append(
+                    f"git worktree remove --force {self.path} failed: "
+                    + proc.stderr.decode("utf-8", "replace").strip()
+                )
+            self.added = False
+        shutil.rmtree(str(self.tmp), ignore_errors=True)
+        return warnings
+
+    def __enter__(self) -> "DisposableWorktree":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        for w in self.close():
+            sys.stderr.write(f"vs review --runner: warning: {w}\n")
+
+
+# --------------------------------------------------------------------------- process
+
+
+@dataclass
+class Launch:
+    exit_code: Optional[int]
+    stdout: bytes
+    stderr: bytes
+    timed_out: bool = False
+    start_error: str = ""
+
+
+def launch(argv: List[str], cwd: Path, stdin: Optional[bytes], timeout: int) -> Launch:
+    """Run the verifier. On a timeout only the process we started is killed, via its handle."""
+    env = dict(os.environ)
+    for key in _STRIP_ENV:
+        env.pop(key, None)
+    env["VERIFYSTACK_RUNNER"] = "1"
+    try:
+        proc = subprocess.Popen(
+            argv,
+            cwd=str(cwd),
+            env=env,
+            stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    except OSError as exc:
+        return Launch(None, b"", b"", start_error=f"cannot start {argv[0]!r}: {exc}")
+    try:
+        out, err = proc.communicate(input=stdin, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out, err = proc.communicate()
+        return Launch(None, out or b"", err or b"", timed_out=True)
+    return Launch(proc.returncode, out or b"", err or b"")
+
+
+# --------------------------------------------------------------------------- vs review --runner
+
+
+def _brief_text(
+    root: Path, wt: Path, binding: patchid.Binding, cfg: verdict.VerdictConfig, tier: str, reasons: List[str],
+    tm_text: Optional[str], tm_sha: Optional[str],
+) -> Tuple[str, Dict[str, Any]]:
+    """The brief plus the kit's verifier procedure, so the verifier needs no file outside its tree."""
+    kit = findings.kit_dir()
+    vs_path = wt / VS_RELPATH
+    vs_cmd = "python3 " + (VS_RELPATH.as_posix() if vs_path.is_file() else (kit / "scripts" / "vs.py").resolve().as_posix())
+    evidence = review.evidence_paths(cfg, binding)
+    text = review.render_brief(
+        binding, evidence, tier, reasons, vs_cmd,
+        "the section below", "the findings schema the runner passed (or the contract below)",
+        tm_text, tm_sha,
+    )
+    procedure = (kit / "templates" / "verifier-brief.md").read_text(encoding="utf-8")
+    text += "\n---\n\n" + procedure.strip() + "\n"
+    text += "\nYou run in a disposable worktree launched by `vs review --runner`. Do not edit files.\n"
+    return text, review.brief_meta(binding, tier, reasons, evidence, tm_sha)
+
+
+def _apply_launch_facts(raw: bytes, rcfg: RunnerConfig, tier: Optional[str], model: Optional[str]) -> bytes:
+    """Replace self-declared verifier facts with what vs launched (tool, family, tier/model)."""
+    obj = _json_object(raw)
+    if obj is None or not isinstance(obj.get("verifier"), dict):
+        return raw
+    ver = dict(obj["verifier"])
+    ver["tool"] = rcfg.tool
+    if rcfg.model_family:
+        ver["model_family"] = rcfg.model_family
+    if tier is not None and model is not None:
+        ver["tier"] = tier
+        ver["model"] = model
+    obj["verifier"] = ver
+    return _dump(obj)
+
+
+def run(
+    cwd: Path,
+    author: Dict[str, str],
+    staged: bool = False,
+    base: Optional[str] = None,
+    tier: Optional[str] = None,
+    threat_model: Optional[str] = None,
+) -> int:
+    """`vs review --runner`: launch the verifier, extract, compute and write the verdict."""
+    try:
+        root = patchid.repo_toplevel(cwd)
+        binding, _ = patchid.compute(root, staged=staged, base=base)
+        if binding.patch_id == patchid.EMPTY:
+            print(f"vs review --runner: empty patch-id against {binding.base_ref}; nothing to verify")
+            return verdict.EXIT_PASS
+        cfg = verdict.load_config(root)
+        rcfg = load_runner(root)
+        fschema = findings.load_schema(findings.SCHEMA_FILE)
+        vschema = findings.load_schema(findings.VERDICT_SCHEMA_FILE)
+        stats = verdict.diff_stats(root, binding)
+        required, reasons = verdict.required_tier(stats, cfg)
+        if tier is not None and not rcfg.tiers:
+            raise verdict.ConfigError("--tier needs verdict.runner.tiers (a model per tier)")
+        launch_tier = tier or required
+        spec = rcfg.tiers.get(launch_tier) if rcfg.tiers else None
+        if rcfg.tiers and spec is None:
+            raise verdict.ConfigError(f"verdict.runner.tiers has no entry for tier {launch_tier!r}")
+        tm_text, tm_sha = review.read_threat_model(cwd, threat_model)
+        commit = binding.head if binding.scope == "range" else binding.base_sha
+        if not commit:
+            raise verdict.ConfigError(
+                "the runner needs a commit to base its worktree on (staged scope on an unborn branch)",
+                "make an initial commit first",
+            )
+    except (patchid.PatchIdError, verdict.ConfigError, jsonschema_lite.SchemaError) as exc:
+        sys.stderr.write(f"vs review --runner: config error: {getattr(exc, 'message', exc)}\n")
+        hint = getattr(exc, "hint", "")
+        if hint:
+            sys.stderr.write(f"vs review --runner: hint: {hint}\n")
+        return verdict.EXIT_CONFIG
+
+    rdir = verdict.run_dir(root, binding.patch_id)
+    stored = rdir / "findings.json"
+    try:
+        with DisposableWorktree(root, commit, binding.head_tree) as wt:
+            brief, meta = _brief_text(root, wt.path, binding, cfg, required, reasons, tm_text, tm_sha)
+            review.write_brief(root, binding, brief, meta)
+            schema_path = findings.schema_path(findings.SCHEMA_FILE)
+            last_message = wt.tmp / "last-message.json"
+            values: Dict[str, Optional[str]] = {
+                "worktree": str(wt.path),
+                "schema": str(schema_path),
+                "schema_json": json.dumps(json.loads(schema_path.read_text(encoding="utf-8")), separators=(",", ":")),
+                "model": spec.get("model") if spec else None,
+                "effort": spec.get("effort") if spec else None,
+                "prompt": brief,
+                "last_message": str(last_message),
+            }
+            argv = render_argv(rcfg.argv, values)
+            before = tree_snapshot(root)
+            print(f"vs review --runner: launching {rcfg.tool} ({rcfg.extract}) in a disposable worktree, tier {launch_tier}")
+            result = launch(argv, wt.path, brief.encode("utf-8") if rcfg.stdin == "brief" else None, rcfg.timeout_seconds)
+            after = tree_snapshot(root)
+            try:
+                last_bytes: Optional[bytes] = last_message.read_bytes() if last_message.is_file() else None
+            except OSError:
+                last_bytes = None
+    except verdict.ConfigError as exc:
+        sys.stderr.write(f"vs review --runner: config error: {exc.message}\n")
+        if exc.hint:
+            sys.stderr.write(f"vs review --runner: hint: {exc.hint}\n")
+        return verdict.EXIT_CONFIG
+
+    if result.start_error:
+        ext = Extraction(None, "not-started", "error", result.start_error)
+    elif result.timed_out:
+        ext = Extraction(None, "timeout", "error", f"no result within {rcfg.timeout_seconds}s; the process was killed")
+    else:
+        ext = extract(rcfg.extract, result.exit_code, result.stdout, result.stderr, last_bytes)
+    try:
+        current, _ = patchid.compute(root, staged=staged, base=base)
+        moved = current.patch_id != binding.patch_id
+    except patchid.PatchIdError:
+        moved = True
+    if before != after or moved:  # R3: the verifier must never write the author tree
+        ext = Extraction(None, "author-tree-changed", "error", "the author tree changed during the review (R3)")
+
+    rdir.mkdir(parents=True, exist_ok=True)
+    (rdir / "runner.stdout").write_bytes(result.stdout)
+    (rdir / "runner.stderr").write_bytes(result.stderr)
+    if ext.findings_raw is not None:
+        raw = _apply_launch_facts(ext.findings_raw, rcfg, launch_tier if spec else None, spec.get("model") if spec else None)
+        stored.write_bytes(raw)
+        fdoc = findings.parse(raw, fschema)
+    else:
+        if stored.is_file():
+            stored.unlink()  # a findings file from an earlier round must not stand in for this one
+        fdoc = findings.parse(None, fschema, f"no findings from the runner: {ext.outcome}: {ext.detail}")
+    record = {
+        "exit": result.exit_code,
+        "status": ext.status,
+        "outcome": ext.outcome,
+        "tool": rcfg.tool,
+        "extract": rcfg.extract,
+        "stdout_sha256": _sha(result.stdout),
+    }
+    try:
+        doc, outcome = verdict.build_document(
+            root, binding, cfg, fdoc, author, vschema, runner=record, attested_by="vs", isolation=rcfg.isolation
+        )
+        problems = jsonschema_lite.validate(doc, vschema)
+        if problems:
+            raise verdict.ConfigError("internal error: the computed verdict is schema-invalid: " + "; ".join(problems[:3]))
+        out = verdict.verdict_path(root, binding.patch_id)
+        verdict._write_json(out, doc)
+    except (patchid.PatchIdError, verdict.ConfigError, jsonschema_lite.SchemaError) as exc:
+        return verdict._config_exit(exc, "review --runner")
+    if ext.outcome != "ok":
+        print(f"vs review --runner: runner {ext.outcome}: {ext.detail}")
+    verdict._print_outcome(f"patch-id {binding.patch_id}, attested_by vs", outcome)
+    print(f"  written: {out.relative_to(root).as_posix()}")
+    return {"PASS": verdict.EXIT_PASS, "FAIL": verdict.EXIT_FAIL}.get(outcome.verdict, verdict.EXIT_INCONCLUSIVE)

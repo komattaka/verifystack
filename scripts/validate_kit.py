@@ -10,11 +10,14 @@ Verifies:
 5. principles/*.md and skills/*/SKILL.md contain required YAML frontmatter keys.
 6. All Python scripts and templates pass py_compile.
 7. schemas/*.json parse and use only the keywords jsonschema_lite supports.
+8. adapters/: the same file set per tool, valid runner configs, non-blocking end-of-turn
+   hooks (Grok Build: failClosed), and only the verifier role defined (D7, D8).
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import py_compile
 import re
 import sys
@@ -145,7 +148,7 @@ def check_frontmatter_schemas(kit_root: Path) -> list[str]:
 
 def check_python_compile(kit_root: Path) -> list[str]:
     errors: list[str] = []
-    for folder in ("templates", "scripts", "tests"):
+    for folder in ("templates", "scripts", "tests", "adapters"):
         base = kit_root / folder
         if not base.is_dir():
             continue
@@ -177,6 +180,90 @@ def check_schemas(kit_root: Path) -> list[str]:
     return errors
 
 
+ADAPTER_TOOLS = ("claude-code", "codex", "grok-build", "antigravity")
+ADAPTER_HOOK_FILE = {"claude-code": "settings.hooks.json"}
+VERIFIER_AGENT = "verifystack-verifier"
+
+
+def _hook_commands(node: object) -> list[dict]:
+    """Every handler object (a dict with a 'command') anywhere in a hooks config."""
+    found: list[dict] = []
+    if isinstance(node, dict):
+        if isinstance(node.get("command"), str):
+            found.append(node)
+        for value in node.values():
+            found.extend(_hook_commands(value))
+    elif isinstance(node, list):
+        for value in node:
+            found.extend(_hook_commands(value))
+    return found
+
+
+def _agent_description(path: Path) -> str:
+    text = path.read_text(encoding="utf-8")
+    if path.suffix == ".md":
+        return extract_frontmatter(text).get("description", "")
+    match = re.search(r'^description\s*=\s*"""(.*?)"""', text, re.MULTILINE | re.DOTALL)
+    return match.group(1) if match else ""
+
+
+def check_adapters(kit_root: Path) -> list[str]:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from verifystack import runner, verdict
+
+    base = kit_root / "adapters"
+    if not base.is_dir():
+        return ["adapters/ directory is missing"]
+    errors: list[str] = []
+    for name in ("README.md", "stop_hook.py"):
+        if not (base / name).is_file():
+            errors.append(f"adapters/{name} is missing")
+    extra = sorted(p.name for p in base.iterdir() if p.is_dir() and p.name not in ADAPTER_TOOLS and p.name != "__pycache__")
+    if extra:
+        errors.append(f"adapters/ has unexpected tool directories {extra} (tools: {list(ADAPTER_TOOLS)})")
+    for tool in ADAPTER_TOOLS:
+        tdir = base / tool
+        rel = f"adapters/{tool}"
+        if not tdir.is_dir():
+            errors.append(f"{rel}/ is missing")
+            continue
+        if not (tdir / "README.md").is_file():
+            errors.append(f"{rel}/README.md is missing")
+        try:
+            cfg = runner.parse_runner(json.loads((tdir / "runner.json").read_text(encoding="utf-8")))
+            if cfg.tool != tool:
+                errors.append(f"{rel}/runner.json tool {cfg.tool!r} != {tool!r}")
+        except (OSError, ValueError) as exc:
+            errors.append(f"{rel}/runner.json unreadable: {exc}")
+        except verdict.ConfigError as exc:
+            errors.append(f"{rel}/runner.json invalid: {exc.message}")
+        hook_name = ADAPTER_HOOK_FILE.get(tool, "hooks.json")
+        try:
+            handlers = _hook_commands(json.loads((tdir / hook_name).read_text(encoding="utf-8")))
+        except (OSError, ValueError) as exc:
+            errors.append(f"{rel}/{hook_name} unreadable: {exc}")
+            handlers = []
+        if not handlers:
+            errors.append(f"{rel}/{hook_name} defines no hook command")
+        for h in handlers:
+            cmd = h["command"]
+            if "stop_hook.py" not in cmd or f"--tool {tool}" not in cmd:
+                errors.append(f"{rel}/{hook_name}: command must run stop_hook.py --tool {tool}")
+            if "--block" in cmd:
+                errors.append(f"{rel}/{hook_name}: end-of-turn hooks are non-blocking by default (D7); --block is opt-in")
+            if tool == "grok-build" and h.get("failClosed") is not True:
+                errors.append(f"{rel}/{hook_name}: every Grok Build hook must set failClosed: true (D6)")
+        agents = sorted(p for p in (tdir / "agents").glob("*") if p.is_file()) if (tdir / "agents").is_dir() else []
+        names = [p.stem for p in agents]
+        if names != [VERIFIER_AGENT]:
+            errors.append(f"{rel}/agents must define only {VERIFIER_AGENT} (D8), found {names}")
+        for agent in agents:
+            desc = _agent_description(agent)
+            if "Use when" not in desc or "Do NOT use for" not in desc:
+                errors.append(f"{rel}/agents/{agent.name}: description needs 'Use when ... / Do NOT use for ...' (D8)")
+    return errors
+
+
 def validate_kit(kit_root: Path) -> tuple[bool, list[str]]:
     errors: list[str] = []
     errors.extend(check_router_budget(kit_root))
@@ -186,6 +273,7 @@ def validate_kit(kit_root: Path) -> tuple[bool, list[str]]:
     errors.extend(check_frontmatter_schemas(kit_root))
     errors.extend(check_python_compile(kit_root))
     errors.extend(check_schemas(kit_root))
+    errors.extend(check_adapters(kit_root))
     return len(errors) == 0, errors
 
 

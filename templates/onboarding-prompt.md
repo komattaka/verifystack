@@ -1,6 +1,6 @@
 # Agent-Agnostic Project Onboarding Prompt (`verifystack`)
 
-> Paste this prompt into **any** AI coding agent (Antigravity, Claude Code, Codex, Cursor, or another tool) after running `python3 scripts/init_project.py --target <repo>` (Windows: `py -3 scripts/init_project.py ...`). Zero vendor-specific CLI commands are required.
+> Paste this prompt into **any** AI coding agent (Antigravity, Claude Code, Codex, Grok Build, or another tool) after running `python3 scripts/init_project.py --target <repo>` (Windows: `py -3 scripts/init_project.py ...`). Zero vendor-specific CLI commands are required.
 
 ```markdown
 You are onboarding `verifystack` into this repository. Inspect the codebase carefully and propose concrete, domain-tailored drafts first so the user only confirms or adjusts (never force the user to invent eval designs from scratch), and never overwrite existing human decisions or domain code.

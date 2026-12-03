@@ -122,7 +122,7 @@ def load_config(repo_root: Path) -> VerdictConfig:
     cfg.small_max_files = _non_negative_int(small.get("max_files", DEFAULT_SMALL["max_files"]), "max_files")
     cfg.small_max_lines = _non_negative_int(small.get("max_lines", DEFAULT_SMALL["max_lines"]), "max_lines")
     runner = section.get("runner")
-    if runner is not None and not isinstance(runner, dict):  # the runner itself is S5
+    if runner is not None and not isinstance(runner, dict):  # validated in full by runner.parse_runner
         raise ConfigError("gates.json verdict.runner must be null or an object")
     return cfg
 
@@ -547,6 +547,7 @@ def build_document(
     verdict_schema: Dict[str, Any],
     runner: Optional[Dict[str, Any]] = None,
     attested_by: str = "self",
+    isolation: str = "worktree",
 ) -> Tuple[Dict[str, Any], Outcome]:
     """Assemble and compute a verdict document (shared by `vs verdict record` and S5's runner)."""
     stats = diff_stats(repo_root, binding)
@@ -573,7 +574,7 @@ def build_document(
             "model_family": ver.get("model_family"),
             "tier": ver.get("tier"),
             "context": "fresh" if attested_by == "vs" else "unattested",
-            "isolation": "worktree" if attested_by == "vs" else "none",
+            "isolation": isolation if attested_by == "vs" else "none",
             "attested_by": attested_by,
         },
         "runner": runner,
@@ -747,6 +748,12 @@ def verify(repo_root: Path, binding: patchid.Binding) -> CheckResult:
         if (rdir / "brief.json").is_file() and tm != doc["threat_model_sha256"]:
             problems.append("stored threat_model_sha256 differs from the prepared brief")
 
+    runner_rec = doc.get("runner")
+    stdout_file = rdir / "runner.stdout"
+    if isinstance(runner_rec, dict) and runner_rec.get("stdout_sha256") and stdout_file.is_file():
+        if hashlib.sha256(stdout_file.read_bytes()).hexdigest() != runner_rec["stdout_sha256"]:
+            problems.append("stored runner.stdout_sha256 differs from .verifystack/run/<patch-id>/runner.stdout")
+
     citer = Citations(repo_root, binding, stats.paths, cfg)
     outcome = compute(doc, cfg.gates_sha256, citer)
     recomputed_findings = [(f["id"], f["final"], f["downgrade_reason"]) for f in outcome.findings]
@@ -794,7 +801,10 @@ def check(
         print(f"verdict: INCONCLUSIVE -- no valid verdict for patch-id {result.patch_id}")
         for p in result.problems:
             print(f"  - {p}")
-        print("  next: vs gate --full && vs review --prepare, run the verifier, then vs verdict record --from <findings.json>")
+        print(
+            "  next: vs gate --full, then vs review --runner --author-tool T --author-model M --author-tier TIER "
+            "(attested_by vs), or vs review --prepare + an in-session verifier + vs verdict record (attested_by self)"
+        )
     else:
         print(f"verdict: INCONCLUSIVE -- the recorded verdict for patch-id {result.patch_id} is {result.verdict}, not PASS")
     return EXIT_INCONCLUSIVE

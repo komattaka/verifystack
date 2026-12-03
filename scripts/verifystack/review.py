@@ -1,9 +1,10 @@
-"""`vs review --prepare`: the verifier brief (design v0.5 §3.3 R1).
+"""`vs review`: the verifier brief (design v0.5 §3.3 R1) and the headless runner (S5).
 
 The brief holds only base, head, scope, the `vs diff` command, the evidence paths, the
 required tier, the output schema and, when bound, the threat model. It never holds diff
 text or an author summary: the verifier derives the diff itself and echoes the patch-id
-it computed. The headless runner (`vs review --runner`) is slice S5.
+it computed. `vs review --runner` (``runner.py``) launches the configured headless
+verifier with the same brief and records the verdict with ``attested_by: vs``.
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from . import findings, jsonschema_lite, patchid, verdict
 
@@ -27,48 +28,47 @@ def _display(path: Path, root: Path) -> str:
         return path.resolve().as_posix()
 
 
-def prepare(cwd: Path, staged: bool = False, base: Optional[str] = None, threat_model: Optional[str] = None) -> int:
+def read_threat_model(cwd: Path, threat_model: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
+    """(text, sha256) of the threat model file, or (None, None) when none is bound."""
+    if threat_model is None:
+        return None, None
+    tm_path = Path(threat_model)
+    if not tm_path.is_absolute():
+        tm_path = Path(cwd) / tm_path
     try:
-        root = patchid.repo_toplevel(cwd)
-        binding, _ = patchid.compute(root, staged=staged, base=base)
-        cfg = verdict.load_config(root)
-        findings.load_schema(findings.SCHEMA_FILE)  # the brief points at it: it must be usable
-        stats = verdict.diff_stats(root, binding)
-        tier, tier_reasons = verdict.required_tier(stats, cfg)
-        tm_text = None
-        tm_sha = None
-        if threat_model is not None:
-            tm_path = Path(threat_model)
-            if not tm_path.is_absolute():
-                tm_path = Path(cwd) / tm_path
-            try:
-                raw = tm_path.read_bytes()
-            except OSError as exc:
-                raise verdict.ConfigError(f"cannot read threat model {threat_model}: {exc.strerror or exc}") from exc
-            tm_sha = hashlib.sha256(raw).hexdigest()
-            tm_text = raw.decode("utf-8", "replace").strip()
-    except (patchid.PatchIdError, verdict.ConfigError, jsonschema_lite.SchemaError) as exc:
-        sys.stderr.write(f"vs review: config error: {getattr(exc, 'message', exc)}\n")
-        hint = getattr(exc, "hint", "")
-        if hint:
-            sys.stderr.write(f"vs review: hint: {hint}\n")
-        return verdict.EXIT_CONFIG
+        raw = tm_path.read_bytes()
+    except OSError as exc:
+        raise verdict.ConfigError(f"cannot read threat model {threat_model}: {exc.strerror or exc}") from exc
+    return raw.decode("utf-8", "replace").strip(), hashlib.sha256(raw).hexdigest()
 
-    kit = findings.kit_dir()
-    vs_cmd = "python3 " + _display(kit / "scripts" / "vs.py", root)
-    scope_arg = "--staged" if binding.scope == "staged" else f"--base {binding.base_sha}"
-    evidence = list(cfg.evidence_paths) + [(verdict.RUN_DIR / binding.patch_id).as_posix() + "/"]
+
+def scope_arg(binding: patchid.Binding) -> str:
+    return "--staged" if binding.scope == "staged" else f"--base {binding.base_sha}"
+
+
+def render_brief(
+    binding: patchid.Binding,
+    evidence: List[str],
+    tier: str,
+    tier_reasons: List[str],
+    vs_cmd: str,
+    procedure_ref: str,
+    schema_ref: str,
+    tm_text: Optional[str],
+    tm_sha: Optional[str],
+) -> str:
+    scope = scope_arg(binding)
     lines = [
         "# verifystack verifier brief",
         "",
-        f"Procedure and output contract: `{_display(kit / 'templates' / 'verifier-brief.md', root)}`.",
-        f"Output: one JSON document valid against `{_display(findings.schema_path(findings.SCHEMA_FILE), root)}`.",
+        f"Procedure and output contract: {procedure_ref}.",
+        f"Output: one JSON document valid against {schema_ref}.",
         "",
         f"- scope: {binding.scope}",
         f"- base: {binding.base_ref} {binding.base_sha or '(empty tree)'}",
         f"- head: {binding.head or 'index tree ' + binding.head_tree}",
-        f"- derive the diff yourself: `{vs_cmd} diff {scope_arg}`",
-        f"- echo the patch-id you compute: `{vs_cmd} patch-id {scope_arg}`",
+        f"- derive the diff yourself: `{vs_cmd} diff {scope}`",
+        f"- echo the patch-id you compute: `{vs_cmd} patch-id {scope}`",
         f"- evidence paths (citable besides the diff): {', '.join(evidence)}",
         f"- required verifier tier: {tier}" + (f" ({'; '.join(tier_reasons)})" if tier_reasons else ""),
         "- Windows: use `py -3` instead of `python3`.",
@@ -82,12 +82,30 @@ def prepare(cwd: Path, staged: bool = False, base: Optional[str] = None, threat_
             "",
             tm_text,
         ]
+    return "\n".join(lines) + "\n"
+
+
+def evidence_paths(cfg: verdict.VerdictConfig, binding: patchid.Binding) -> List[str]:
+    return list(cfg.evidence_paths) + [(verdict.RUN_DIR / binding.patch_id).as_posix() + "/"]
+
+
+def write_brief(root: Path, binding: patchid.Binding, text: str, meta: Dict[str, Any]) -> Path:
     run = verdict.run_dir(root, binding.patch_id)
     run.mkdir(parents=True, exist_ok=True)
     brief_md = run / "brief.md"
     with open(str(brief_md), "w", encoding="utf-8", newline="\n") as fh:
-        fh.write("\n".join(lines) + "\n")
-    meta = {
+        fh.write(text)
+    tmp = run / "brief.json.tmp"
+    with open(str(tmp), "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(json.dumps(meta, indent=2, sort_keys=True) + "\n")
+    os.replace(str(tmp), str(run / "brief.json"))
+    return brief_md
+
+
+def brief_meta(
+    binding: patchid.Binding, tier: str, tier_reasons: List[str], evidence: List[str], tm_sha: Optional[str]
+) -> Dict[str, Any]:
+    return {
         "schema": BRIEF_SCHEMA,
         "patch_id": binding.patch_id,
         "scope": binding.scope,
@@ -99,10 +117,39 @@ def prepare(cwd: Path, staged: bool = False, base: Optional[str] = None, threat_
         "evidence_paths": evidence,
         "threat_model_sha256": tm_sha,
     }
-    tmp = run / "brief.json.tmp"
-    with open(str(tmp), "w", encoding="utf-8", newline="\n") as fh:
-        fh.write(json.dumps(meta, indent=2, sort_keys=True) + "\n")
-    os.replace(str(tmp), str(run / "brief.json"))
+
+
+def prepare(cwd: Path, staged: bool = False, base: Optional[str] = None, threat_model: Optional[str] = None) -> int:
+    try:
+        root = patchid.repo_toplevel(cwd)
+        binding, _ = patchid.compute(root, staged=staged, base=base)
+        cfg = verdict.load_config(root)
+        findings.load_schema(findings.SCHEMA_FILE)  # the brief points at it: it must be usable
+        stats = verdict.diff_stats(root, binding)
+        tier, tier_reasons = verdict.required_tier(stats, cfg)
+        tm_text, tm_sha = read_threat_model(cwd, threat_model)
+    except (patchid.PatchIdError, verdict.ConfigError, jsonschema_lite.SchemaError) as exc:
+        sys.stderr.write(f"vs review: config error: {getattr(exc, 'message', exc)}\n")
+        hint = getattr(exc, "hint", "")
+        if hint:
+            sys.stderr.write(f"vs review: hint: {hint}\n")
+        return verdict.EXIT_CONFIG
+
+    kit = findings.kit_dir()
+    vs_cmd = "python3 " + _display(kit / "scripts" / "vs.py", root)
+    evidence = evidence_paths(cfg, binding)
+    text = render_brief(
+        binding,
+        evidence,
+        tier,
+        tier_reasons,
+        vs_cmd,
+        f"`{_display(kit / 'templates' / 'verifier-brief.md', root)}`",
+        f"`{_display(findings.schema_path(findings.SCHEMA_FILE), root)}`",
+        tm_text,
+        tm_sha,
+    )
+    brief_md = write_brief(root, binding, text, brief_meta(binding, tier, tier_reasons, evidence, tm_sha))
     print(f"brief: {brief_md.relative_to(root).as_posix()}")
     print(f"patch-id: {binding.patch_id}")
     print(f"required tier: {tier}")

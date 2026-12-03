@@ -3,7 +3,7 @@
 Non-destructive installer for absorbing verifystack's generic layer into a project.
 
 Copies the generic workflow layer (`AGENTS.md`, `profiles/`, `principles/`, `playbooks/`,
-`skills/`, `templates/`, `schemas/`, and selected harness `profile.yaml`) plus the portable core
+`skills/`, `templates/`, `schemas/`, `adapters/`, and selected harness `profile.yaml`) plus the portable core
 (`scripts/vs.py` and the `scripts/verifystack/` package) into `<target>/.verifystack/`,
 preserving all internal relative Markdown links. Optionally syncs portable skills into
 an agent discovery folder (e.g. `.agents/skills` or `.claude/skills`) with rewritten
@@ -20,7 +20,8 @@ import shutil
 import sys
 from pathlib import Path
 
-MANAGED_DIRS = ("profiles", "principles", "playbooks", "skills", "templates", "schemas")
+MANAGED_DIRS = ("profiles", "principles", "playbooks", "skills", "templates", "schemas", "adapters")
+PROFILE_ALIASES = {"cursor": "grok-build"}  # Grok Build was Cursor (design v0.5 D6)
 HELPER_SCRIPTS = ("preflight.py", "run_replay.py", "vs.py")
 CORE_PACKAGE = "verifystack"  # scripts/verifystack/ -> .verifystack/scripts/verifystack/
 EXISTING_GATE_CANDIDATES = (
@@ -101,6 +102,11 @@ HOOKS_HINT = (
 )
 
 
+def resolve_profile(profile: str) -> str:
+    """Canonical profile name; back-compat aliases (``cursor``) map to the current name."""
+    return PROFILE_ALIASES.get(profile, profile)
+
+
 def install_into_repo(
     kit_root: Path,
     target_repo: Path,
@@ -111,6 +117,7 @@ def install_into_repo(
 ) -> dict[str, list[str]]:
     kit_root = kit_root.resolve()
     target_repo = target_repo.resolve()
+    profile = resolve_profile(profile)
     profile_src = kit_root / "profiles" / f"{profile}.yaml"
     if not profile_src.is_file():
         available = sorted(p.stem for p in (kit_root / "profiles").glob("*.yaml"))

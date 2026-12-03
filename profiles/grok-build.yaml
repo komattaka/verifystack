@@ -1,7 +1,7 @@
-# Cursor Harness Profile
-harness: cursor
+# Grok Build Harness Profile (formerly Cursor; `--profile cursor` is accepted as an alias)
+harness: grok-build
 notes: >
-  Maps abstract capability roles cleanly for multi-model Cursor setups.
+  Maps abstract capability roles cleanly for multi-model Grok Build setups.
 
 roles:
   reasoning:
@@ -30,6 +30,6 @@ parallelism:
 
 replay_execution:
   mode: fresh_session_or_cli_worktree
-  isolation: "Fresh Cursor Agent/Composer thread or headless CI runner per git worktree (zero shared context)"
-  recommended_command: "git worktree add ../trial-<n> <pinned_commit> && cursor-agent -p \"Execute .verifystack/eval-benchmark.md scenario <id>\" (or fresh IDE Agent tab per worktree)"
-  fallback: "Open N = 10-15 brand-new Cursor Agent tabs on pinned worktrees and log each trial in .verifystack/eval-benchmark.md"
+  isolation: "Fresh Grok Build agent session or headless CI runner per git worktree (zero shared context)"
+  recommended_command: "git worktree add ../trial-<n> <pinned_commit> && grok -p \"Execute .verifystack/eval-benchmark.md scenario <id>\" --cwd ../trial-<n> (or a fresh agent tab per worktree)"
+  fallback: "Open N = 10-15 brand-new Grok Build agent sessions on pinned worktrees and log each trial in .verifystack/eval-benchmark.md"

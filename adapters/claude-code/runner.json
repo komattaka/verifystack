@@ -1,0 +1,25 @@
+{
+  "tool": "claude-code",
+  "argv": [
+    "claude", "-p",
+    "--output-format", "json",
+    "--json-schema", "{schema_json}",
+    "--model", "{model}",
+    "--effort", "{effort}",
+    "--tools", "Read,Grep,Glob,Bash",
+    "--allowedTools", "Read,Grep,Glob,Bash(python3 .verifystack/scripts/vs.py diff *),Bash(python3 .verifystack/scripts/vs.py patch-id *),Bash(git diff *),Bash(git log *),Bash(git show *)",
+    "--disallowedTools", "mcp__*",
+    "--permission-mode", "dontAsk",
+    "--no-session-persistence"
+  ],
+  "extract": "claude-json",
+  "stdin": "brief",
+  "model_family": "claude",
+  "tiers": {
+    "light": {"model": "haiku", "effort": "low"},
+    "standard": {"model": "sonnet", "effort": "medium"},
+    "high": {"model": "opus", "effort": "high"}
+  },
+  "timeout_seconds": 1800,
+  "isolation": "worktree+tools-allowlist"
+}

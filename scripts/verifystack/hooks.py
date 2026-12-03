@@ -331,15 +331,15 @@ def run_chained(root: Path, name: str, args: Sequence[str], stdin: Optional[byte
 def _print_verdict_next(binding: patchid.Binding, scope_args: List[str], tail: List[str]) -> None:
     vs = _vs_prefix()
     scope = " ".join(_q(a) for a in scope_args)
+    author = "--author-tool <tool> --author-model <model> --author-tier <light|standard|high>"
     print("  next (run from the repository root):")
     print(f"    {vs} gate --full {scope}")
-    print(f"    {vs} review --prepare {scope}")
-    print(f"    # run an independent verifier on .verifystack/run/{binding.patch_id}/brief.md;")
-    print("    # save its findings JSON outside the repository, then:")
-    print(
-        f"    {vs} verdict record --from <findings.json> {scope} "
-        "--author-tool <tool> --author-model <model> --author-tier <light|standard|high>"
-    )
+    print("    # independent headless verifier (attested_by vs; needs gates.json verdict.runner):")
+    print(f"    {vs} review --runner {scope} {author}")
+    print("    # or an in-session verifier (attested_by self; not enough at the high tier):")
+    print(f"    #   {vs} review --prepare {scope}")
+    print(f"    #   run the verifier on .verifystack/run/{binding.patch_id}/brief.md, save its findings")
+    print(f"    #   JSON outside the repository, then: {vs} verdict record --from <findings.json> {scope} {author}")
     print(f"    {vs} verdict check {scope}")
     for line in tail:
         print(f"    {line}")

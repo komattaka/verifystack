@@ -6,7 +6,7 @@ Installs the generic `.verifystack/` layer non-destructively, auto-detects the
 target repository's tech stack, candidate Layer 1 verification commands, shared
 hub files, and existing governance files, and writes `.verifystack/onboarding-brief.md`
 containing a tailored copy-paste prompt usable in any AI coding agent (Antigravity,
-Claude Code, Codex, Cursor, etc.) without locking into any vendor CLI.
+Claude Code, Codex, Grok Build, etc.) without locking into any vendor CLI.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ TEMPLATES_DIR = KIT_ROOT / "templates"
 if str(TEMPLATES_DIR) not in sys.path:
     sys.path.insert(0, str(TEMPLATES_DIR))
 
-from install_into_repo import HOOKS_HINT, install_into_repo  # noqa: E402
+from install_into_repo import HOOKS_HINT, install_into_repo, resolve_profile  # noqa: E402
 
 SKIP_DIRS = {
     ".git",
@@ -477,7 +477,7 @@ def init_project(
         dry_run=dry_run,
         skip_starter_gate=skip_starter_gate,
     )
-    replay_execution = _extract_profile_replay_execution(kit_root.resolve(), profile)
+    replay_execution = _extract_profile_replay_execution(kit_root.resolve(), resolve_profile(profile))
     brief_text = render_onboarding_brief(
         target_repo,
         profile,
@@ -522,7 +522,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--profile",
         default="generic",
-        help="Harness profile (generic, antigravity, claude-code, codex, cursor)",
+        help="Harness profile (generic, antigravity, claude-code, codex, grok-build; alias: cursor)",
     )
     parser.add_argument(
         "--tier",

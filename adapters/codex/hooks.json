@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 .verifystack/adapters/stop_hook.py --tool codex",
+            "timeout": 120
+          }
+        ]
+      }
+    ]
+  }
+}

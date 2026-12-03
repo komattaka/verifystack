@@ -74,7 +74,10 @@
       "properties": {
         "exit": {"type": ["integer", "null"]},
         "status": {"type": ["string", "null"]},
-        "outcome": {"enum": ["ok", "refused", "denied", "error", "unparseable"]}
+        "outcome": {"enum": ["ok", "refused", "denied", "error", "unparseable"]},
+        "tool": {"type": "string", "minLength": 1},
+        "extract": {"enum": ["raw", "claude-json", "codex-last-message", "agy-json", "grok-json"]},
+        "stdout_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
       }
     },
     "round": {"type": ["integer", "null"], "minimum": 1},

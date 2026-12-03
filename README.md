@@ -40,15 +40,16 @@ flowchart LR
 | Directory | Contents | Design Rule |
 |---|---|---|
 | [AGENTS.md](AGENTS.md) | Ultra-thin router (< 90 lines) | Precedence, Hard Stops, Parallel Lease, Playbook table |
-| [profiles/](profiles/generic.yaml) | Harness adapters (`generic`, `antigravity`, `claude-code`, `codex`, `cursor`) | Only place concrete model names live |
-| [principles/](principles/ledger-precedence.md) | 10 atomic engineering principles (`1 file = 1 rule`) | Frontmatter `id`, `trigger`, `enforcement: soft\|hard` |
+| [profiles/](profiles/generic.yaml) | Harness role mappings (`generic`, `antigravity`, `claude-code`, `codex`, `grok-build`) | Only place concrete model names live |
+| [adapters/](adapters/README.md) | Per-tool convenience files (Claude Code, Codex, Grok Build, Antigravity): runner argv, the `verifystack-verifier` definition, a non-blocking end-of-turn hook | Same file set per tool; never a guarantee |
+| [principles/](principles/ledger-precedence.md) | 11 atomic engineering principles (`1 file = 1 rule`) | Frontmatter `id`, `trigger`, `enforcement: soft\|hard` |
 | [playbooks/](playbooks/bugfix.md) | 7 risk-tiered workflows | `investigate`, `bugfix`, `feature-light`, `feature-planned`, `refactor`, `experiment`, `ship` |
 | [skills/](skills/verify/SKILL.md) | 6 portable agent skills (`SKILL.md`) | `verify`, `clean-diff`, `how-why`, `blast-radius`, `arena`, `trace-eval` (2-mode behavioral eval) |
 | [templates/](templates/onboarding-prompt.md) | Ready-to-adopt Gate, Onboarding, Eval & Ledger templates | `onboarding-prompt.md`, `eval-benchmark.template.md`, `decision-ledger.md`, `verifier-brief.md`, `quality_gate`, non-destructive installer |
 | [schemas/](schemas/findings.schema.json) | `verifystack/findings@1` (verifier output) and `verifystack/verdict@1` (code output) | JSON Schema subset checked by `jsonschema_lite.py`; verdicts stay local and git-ignored by default |
 | [scripts/init_project.py](scripts/init_project.py) | Harness-agnostic project onboarding CLI | Auto-detects stack/commands/hubs & emits tailored onboarding brief |
 | [scripts/validate_kit.py](scripts/validate_kit.py) | Self-integrity validator (zero third-party deps) | Checks line budget, broken links, profile parity, zero leaked model IDs |
-| [scripts/vs.py](scripts/vs.py) | v0.5 portable core (in progress; installed to `.verifystack/scripts/`) | `vs patch-id`, `vs diff` (pinned diff, `git patch-id --verbatim`), `vs gate --fast\|--full`, `vs review --prepare`, `vs verdict record\|check`, `vs hooks install\|uninstall\|status`, `vs hook pre-commit\|pre-push`, `vs ci`; exit 0 PASS, 1 FAIL, 2 INCONCLUSIVE, 3 config error |
+| [scripts/vs.py](scripts/vs.py) | v0.5 portable core (in progress; installed to `.verifystack/scripts/`) | `vs patch-id`, `vs diff` (pinned diff, `git patch-id --verbatim`), `vs gate --fast\|--full`, `vs review --prepare\|--runner`, `vs verdict record\|check`, `vs status`, `vs hooks install\|uninstall\|status`, `vs hook pre-commit\|pre-push`, `vs ci`; exit 0 PASS, 1 FAIL, 2 INCONCLUSIVE, 3 config error |
 
 ---
 
@@ -65,7 +66,7 @@ python3 -m unittest discover -s tests -v   # takes a few minutes
 ```
 
 ### 2. Two-Step Harness-Agnostic Onboarding
-Works identically with **Antigravity, Claude Code, Codex, Cursor, or any AI coding agent** (zero vendor CLI lock-in).
+Works identically with **Antigravity, Claude Code, Codex, Grok Build, or any AI coding agent** (zero vendor CLI lock-in).
 
 1. **Pre-scan & Install `.verifystack/` Non-Destructively**:
 ```bash
@@ -83,12 +84,12 @@ python3 scripts/init_project.py --target /path/to/your-repo --profile generic --
      | `antigravity` | Google Antigravity | `.agents/skills` | [profiles/antigravity.yaml](profiles/antigravity.yaml) |
      | `claude-code` | Anthropic Claude Code | `.claude/skills` | [profiles/claude-code.yaml](profiles/claude-code.yaml) |
      | `codex` | OpenAI Codex CLI / IDE | `.agents/skills` | [profiles/codex.yaml](profiles/codex.yaml) |
-     | `cursor` | Cursor | `.cursor/skills` *(or rules)* | [profiles/cursor.yaml](profiles/cursor.yaml) |
+     | `grok-build` (alias `cursor`) | Grok Build (formerly Cursor) | `.agents/skills` *(or `.grok/skills`)* | [profiles/grok-build.yaml](profiles/grok-build.yaml) |
 
    - Use `python3 templates/install_into_repo.py --target /path/to/your-repo --profile <name>` directly for non-interactive upgrades/syncs, or add your own `profiles/<tool>.yaml` defining the 4 abstract roles.
    - `gates.json` keeps the portable token `python` (or `python3`) as the first element of a command; `quality_gate.py` maps it to the interpreter running the gate (`sys.executable`), so the same file works on macOS, Linux and Windows.
    - `scripts/run_replay.py` runs `--agent-cmd` / `--verify-cmd` strings through the OS shell (`sh` on macOS/Linux, `cmd.exe` on Windows), so write them in that shell's syntax.
-   - Add `--skills-dir .agents/skills` (or `.claude/skills`, `.cursor/skills`) to mirror portable skills with rewritten links while preserving existing domain skills.
+   - Add `--skills-dir .agents/skills` (the neutral default; or `.claude/skills`, `.grok/skills`) to mirror portable skills with rewritten links while preserving existing domain skills.
    - Add `--tier light` for a quick-start **escape hatch** (`AGENTS.md`, `D-001` invariants, and existing Layer 1 checks only, deferring mutation kills, blocking Layer 2 Verifier, and `N = 10–15` Mode B replay until needed).
 2. **Tailor to Your Product via Any Agent**:
    Open your coding agent in `/path/to/your-repo` and paste the short prompt generated in `.verifystack/onboarding-brief.md` (backed by [onboarding-prompt.md](templates/onboarding-prompt.md)). Using the repository's factual scan signals and `.verifystack/profile.yaml`, your AI proactively proposes high-cost failure modes, hard invariants (`D-001`), and a domain-tailored `.verifystack/eval-benchmark.md` ([eval-benchmark.template.md](templates/eval-benchmark.template.md)) for you to confirm in 3–5 questions.
@@ -104,7 +105,21 @@ python3 .verifystack/scripts/vs.py ci --base origin/main  # any CI: full gate (+
 - `pre-commit` runs `vs gate --fast` (plus a staged-verdict check when `verdict.enforce_at` is `"commit"`); `pre-push` requires a valid PASS verdict for each pushed ref's own commit and prints the exact next commands when it blocks.
 - `vs ci` checks the verdict only with `verdict.storage: "committed"`; with the default local storage CI re-runs the full gate and never reports the change as verified. Example workflow: [github-actions.verifystack.yml](templates/ci/github-actions.verifystack.yml).
 
-### 4. Behavioral Evaluation (`trace-eval`): Online Telemetry vs. Offline 10–15-Trial Replay
+### 4. Independent Verifier and Tool Parity
+`vs review --runner --author-tool T --author-model M --author-tier TIER` launches the headless verifier configured in `gates.json` `verdict.runner` (copy one from [adapters/](adapters/README.md)) in a disposable worktree, reads its output with a fail-closed extractor, and records the verdict as `attested_by: vs`. An in-session subagent plus `vs verdict record` is `attested_by: self` (warned; INCONCLUSIVE at the `high` tier). See [independent-verifier.md](principles/independent-verifier.md). The guarantee row is identical for every tool; the rest is convenience.
+
+| Capability | Claude Code | Codex | Grok Build | Antigravity |
+|---|---|---|---|---|
+| Gates, patch-id, verdict, git hooks, `vs ci` (guarantee) | core | core | core | core |
+| Headless runner (`attested_by: vs`) | `claude -p --json-schema` | `codex exec --output-schema` | `grok -p`; output shape undocumented, so only a bare findings document passes | `agy -p --json-schema`; exits 0 on a denial, so `status` is checked |
+| Runner read-only | tools allowlist + `dontAsk` | OS sandbox `read-only` | none (deny rules in `.grok/config.toml`) | none |
+| Write isolation for every runner | disposable worktree; author-tree changes are INCONCLUSIVE | same | same | same |
+| In-session verifier (`attested_by: self`) | `.claude/agents/` | `.codex/agents/*.toml` | `.grok/agents/` (`readonly: true`) | `.agents/agents/` |
+| End-of-turn hook (non-blocking; `--block` opt-in) | Stop | Stop | `stop` with `failClosed: true` | Stop |
+
+Unverified vendor details are marked in each adapter README; they can only make a run INCONCLUSIVE, never PASS.
+
+### 5. Behavioral Evaluation (`trace-eval`): Online Telemetry vs. Offline 10–15-Trial Replay
 Prompt rules and new LLM versions suffer from stochastic variance; 1–2 heterogeneous tasks are not enough to judge a model upgrade:
 - **Mode A — Online Operational Telemetry (`N = 1–3` real tasks)**: Reads the generated verdicts (`.verifystack/verdicts/`) when updating `AGENTS.md`, playbooks, or skills to catch workflow friction early.
 - **Mode B — Offline Fixed Replay Benchmark (`N = 10–15` repeated trials)**: Mandatory before adopting a new LLM or pruning core rules (optional/deferred in `light` tier). Resets `git worktree` (or the harness workflow defined in `replay_execution` inside `profiles/*.yaml`) to frozen snapshots and scores AI-proposed domain scenarios recorded in [eval-benchmark.template.md](templates/eval-benchmark.template.md) (`Defect Recall`, `FP Rate`, `pass@1`, `pass^k`, `Stop-Rule Adherence k/N`). See [trace-eval/SKILL.md](skills/trace-eval/SKILL.md).
@@ -120,7 +135,7 @@ Prompt-only agent kits often break down over weeks of real development: teams an
 - **Evidence-Bound Verification (`verify`)**: An independent verifier emits findings with `path:line` and a concrete scenario; code computes the verdict (worst case wins, missing evidence is INCONCLUSIVE) and binds it to the exact patch-id, so any later edit makes it stale.
 - **Institutional Memory First (`how-why`)**: Queries `docs/decisions/decision-ledger.md` before refactoring or reversing legacy constraints so agents stop "fixing" intentional architecture.
 - **Conflict-Safe Parallelism + 2-Mode Eval (`trace-eval`)**: Compresses guidance into **7 practical playbooks** guarded by automatic `Write Scope` leases and shared-hub escalation, plus Mode A/B trace evaluation (with a `--tier light` quick-start escape hatch).
-- **Harness & Model Portable**: Core markdown workflows never hardcode concrete commercial model IDs; harness and replay mappings live solely in `profiles/*.yaml` (`generic`, `antigravity`, `claude-code`, `codex`, `cursor`).
+- **Harness & Model Portable**: Core markdown workflows never hardcode concrete commercial model IDs; harness and replay mappings live solely in `profiles/*.yaml` (`generic`, `antigravity`, `claude-code`, `codex`, `grok-build`).
 
 ---
 

@@ -33,6 +33,22 @@ def _add_scope(parser: argparse.ArgumentParser) -> None:
     scope.add_argument("--staged", action="store_true", help="index vs HEAD (empty tree on an unborn branch)")
 
 
+def _add_author(parser: argparse.ArgumentParser, required: bool) -> None:
+    parser.add_argument("--author-tool", required=required)
+    parser.add_argument("--author-model", required=required)
+    parser.add_argument("--author-tier", required=required, choices=("light", "standard", "high"))
+    parser.add_argument("--author-family", default="unknown", help="author model family (for cross_family)")
+
+
+def _author(args: argparse.Namespace) -> dict:
+    return {
+        "tool": args.author_tool,
+        "model": args.author_model,
+        "model_family": args.author_family,
+        "tier": args.author_tier,
+    }
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = _Parser(prog="vs", description="verifystack core: bind verdicts to the exact code state")
     sub = parser.add_subparsers(dest="command", metavar="<command>", parser_class=_Parser)
@@ -51,20 +67,26 @@ def _build_parser() -> argparse.ArgumentParser:
     tier.add_argument("--full", dest="tier", action="store_const", const="full")
     _add_scope(p_gate)
 
-    p_review = sub.add_parser("review", help="--prepare: write the verifier brief (no diff text, no author summary)")
-    p_review.add_argument("--prepare", action="store_true", required=True, help="write .verifystack/run/<patch-id>/brief.md")
+    p_review = sub.add_parser("review", help="--prepare: write the brief; --runner: launch the headless verifier (attested_by vs)")
+    mode = p_review.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--prepare", action="store_true", help="write .verifystack/run/<patch-id>/brief.md")
+    mode.add_argument("--runner", action="store_true", help="run gates.json verdict.runner in a disposable worktree, then record")
     p_review.add_argument("--threat-model", default=None, metavar="FILE", help="bind a threat model (sha256 in the verdict)")
+    p_review.add_argument("--tier", default=None, choices=("light", "standard", "high"), help="--runner: verifier tier (default: required)")
+    _add_author(p_review, required=False)
     _add_scope(p_review)
+
+    p_status = sub.add_parser("status", help="verdict state of the current patch-id (always exit 0; a reminder, not a gate)")
+    p_status.add_argument("--short", action="store_true", help="one line")
+    p_status.add_argument("--json", action="store_true", help="print JSON")
+    _add_scope(p_status)
 
     p_verdict = sub.add_parser("verdict", help="record: compute the verdict from findings; check: is there a valid PASS?")
     vsub = p_verdict.add_subparsers(dest="verdict_command", metavar="<record|check>", parser_class=_Parser)
     vsub.required = True
     p_rec = vsub.add_parser("record", help="validate findings, compute and write the verdict (attested_by: self)")
     p_rec.add_argument("--from", dest="source", required=True, metavar="FILE|-", help="findings JSON (- = stdin)")
-    p_rec.add_argument("--author-tool", required=True)
-    p_rec.add_argument("--author-model", required=True)
-    p_rec.add_argument("--author-tier", required=True, choices=("light", "standard", "high"))
-    p_rec.add_argument("--author-family", default="unknown", help="author model family (for cross_family)")
+    _add_author(p_rec, required=True)
     _add_scope(p_rec)
     p_chk = vsub.add_parser("check", help="exit 0 only when a valid PASS exists for the current patch-id")
     chk_scope = p_chk.add_mutually_exclusive_group()
@@ -108,9 +130,22 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         return gates.run_gate(Path.cwd(), args.tier, staged=args.staged, base=args.base)
     if args.command == "review":
+        if args.runner:
+            if not (args.author_tool and args.author_model and args.author_tier):
+                _build_parser().error("--runner needs --author-tool, --author-model and --author-tier")
+            from verifystack import runner
+
+            return runner.run(Path.cwd(), _author(args), staged=args.staged, base=args.base, tier=args.tier,
+                              threat_model=args.threat_model)
+        if args.tier:
+            _build_parser().error("--tier applies to --runner only")
         from verifystack import review
 
         return review.prepare(Path.cwd(), staged=args.staged, base=args.base, threat_model=args.threat_model)
+    if args.command == "status":
+        from verifystack import status
+
+        return status.run(Path.cwd(), short=args.short, as_json=args.json, staged=args.staged, base=args.base)
     if args.command in ("hooks", "hook", "ci"):
         from verifystack import hooks
 
@@ -127,13 +162,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         from verifystack import verdict
 
         if args.verdict_command == "record":
-            author = {
-                "tool": args.author_tool,
-                "model": args.author_model,
-                "model_family": args.author_family,
-                "tier": args.author_tier,
-            }
-            return verdict.record(Path.cwd(), args.source, author, staged=args.staged, base=args.base)
+            return verdict.record(Path.cwd(), args.source, _author(args), staged=args.staged, base=args.base)
         if args.staged and args.ref:
             _build_parser().error("--ref and --staged are mutually exclusive")
         return verdict.check(Path.cwd(), staged=args.staged, base=args.base, ref=args.ref)
