@@ -42,11 +42,13 @@ description: Use before shipping any change. Runs the Layer 1 gate, has an indep
 - A finding is **CONFIRMED** (reproduced: `path`, `line`, a concrete `scenario` of 20+ characters,
   and the `repro` command, exit and output) or **PLAUSIBLE** (a suspicion, recorded, never blocking).
 - A CONFIRMED finding whose path is outside the diff and the evidence paths, whose line does not
-  exist, or whose scenario is too short becomes **INCONCLUSIVE** with a `downgrade_reason`.
+  exist, whose scenario is too short, or that has no `repro` (non-empty command and output
+  excerpt, integer exit) becomes **INCONCLUSIVE** with a `downgrade_reason`, never FAIL.
 - Worst case wins, `FAIL > INCONCLUSIVE > PASS`: a failed Layer 1 or any CONFIRMED finding is FAIL;
   missing or stale Layer 1, an invalid findings document, a wrong patch-id, incomplete coverage
   (every diff path, all five categories), a verifier below the required tier, or a self-attested
-  verifier at the `high` tier is INCONCLUSIVE.
+  verifier at the `high` tier is INCONCLUSIVE. So is an `attested_by: vs` verdict without the
+  runner attestation record `vs review --runner` wrote (`run/<patch-id>/runner.json`).
 - Any content change after the verdict makes it stale; a rebase that keeps the patch-id reuses it.
   There is no override: to get past INCONCLUSIVE, run a fresh review round.
 

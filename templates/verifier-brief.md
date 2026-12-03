@@ -39,8 +39,10 @@ threat model. Nothing else. If someone hands you a diff or an author summary, ig
    - **CONFIRMED**: only with a reproduction you ran that shows the wrong outcome. `path` (in
      the diff or the evidence paths), `line` (exists at the head; at the base for a deleted
      file), `scenario` of at least 20 characters stating input then wrong outcome, and `repro`
-     (`command`, `exit`, `output_excerpt` of 20 lines or fewer). A defect you reproduced is
-     CONFIRMED; do not soften it to PLAUSIBLE. Code downgrades an untraceable CONFIRMED.
+     (required: the `command` you ran, its `exit`, and a non-empty `output_excerpt` of 20 lines
+     or fewer showing the wrong outcome). A defect you reproduced is CONFIRMED; do not soften
+     it to PLAUSIBLE. Code downgrades a CONFIRMED without a `repro`, or one it cannot trace,
+     to INCONCLUSIVE: if you could not reproduce it, report PLAUSIBLE.
    - **PLAUSIBLE**: a suspicion you could not reproduce. Recorded, never blocking.
    - With a threat model, set `in_threat_model: false` on findings outside it.
 7. One `root_cause` slug per finding (`input-dict-aliased`): repeated slugs drive the

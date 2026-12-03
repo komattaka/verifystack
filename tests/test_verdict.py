@@ -91,6 +91,7 @@ def _finding(**kw: Any) -> Dict[str, Any]:
         "path": "src/rate.py",
         "line": 3,
         "scenario": "rate=-0.005 rounds toward zero instead of away",
+        "repro": {"command": "python -c \"print(rate(-0.005))\"", "exit": 0, "output_excerpt": "-0.0"},
     }
     base.update(kw)
     return base
@@ -190,7 +191,7 @@ TABLE = [
         "required_tier": "high",
         "author": {"tool": "a", "model": "m", "model_family": "x", "tier": "high"},
         "verifier": _set_verifier(tier="high", attested_by="vs", context="fresh"),
-        "runner": {"exit": 0, "status": "ok", "outcome": "ok"}}, "PASS", ""),
+        "runner": {"exit": 0, "status": "ok", "outcome": "ok", "attestation_sha256": "e" * 64}}, "PASS", ""),
     ("inconclusive_finding_is_inconclusive", {"findings": [_finding(status="CONFIRMED", scenario="too short")]},
      "INCONCLUSIVE", "finding F1 INCONCLUSIVE"),
     ("runner_denied_is_inconclusive", {"runner": {"exit": 0, "status": "denied", "outcome": "denied"}},
@@ -216,7 +217,7 @@ class VerdictTableTests(unittest.TestCase):
             required_tier="high",
             author={"tool": "a", "model": "m", "model_family": "x", "tier": "high"},
             verifier=_set_verifier(tier="high", attested_by="vs", context="fresh"),
-            runner={"exit": 0, "status": "ok", "outcome": "ok"},
+            runner={"exit": 0, "status": "ok", "outcome": "ok", "attestation_sha256": "e" * 64},
         )
         self.assertEqual(verdict.compute(doc, GATES_SHA, _citer).verdict, "PASS")
         doc["verifier"]["tier"] = "standard"

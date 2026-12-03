@@ -77,6 +77,10 @@ class PatchIdError(Exception):
         self.hint = hint
 
 
+class BaseNarrowsPushError(PatchIdError):
+    """An explicit base would verify less than a push publishes (design §9 D11): exit 3."""
+
+
 @dataclass
 class Binding:
     scope: str  # "range" | "staged"
@@ -203,11 +207,77 @@ def default_staged(cwd: Path, staged: bool = False, base: Optional[str] = None, 
 
 
 BASE_REMEDIES = (
-    "Remedies, any one: (1) pass --base <ref>; (2) export VERIFYSTACK_BASE=<ref>; "
+    "Remedies, any one, where <ref> is the branch this work forks from (for example origin/main), "
+    "never a commit of the change itself such as HEAD~1: (1) pass --base <ref>; "
+    "(2) export VERIFYSTACK_BASE=<ref>; "
     "(3) set \"verdict\": {\"base\": \"<ref>\"} in .verifystack/gates.json; "
     "(4) in a repo with no remote, use the staged scope: set \"verdict\": {\"enforce_at\": \"commit\"} "
     "in .verifystack/gates.json (vs then defaults to --staged), stage the change and verify before committing"
 )
+
+
+def _explicit_bases(toplevel: Path, base: Optional[str]) -> List[Tuple[str, Optional[str]]]:
+    return [
+        ("--base", base),
+        (BASE_ENV, os.environ.get(BASE_ENV) or None),
+        (f"{GATES_RELPATH.as_posix()} verdict.base", _gates_base(toplevel)),
+    ]
+
+
+def _resolve_explicit(cwd: Path, ref: str, source: str) -> str:
+    _check_ref_text(ref, source)
+    sha = _rev(cwd, f"{ref}^{{commit}}")
+    if not sha:
+        raise PatchIdError(
+            f"base ref {ref!r} from {source} does not resolve to a commit; verifystack never guesses a base",
+            f"fetch it (git fetch) or fix {source}. " + BASE_REMEDIES,
+        )
+    return sha
+
+
+def _merge_base(cwd: Path, a: str, b: str) -> Optional[str]:
+    rc, out, _ = _git_real(cwd, "merge-base", a, b)
+    return out if rc == 0 and out else None
+
+
+def _is_ancestor(cwd: Path, ancestor: str, descendant: str) -> bool:
+    rc, _, _ = _git_real(cwd, "merge-base", "--is-ancestor", ancestor, descendant)
+    return rc == 0
+
+
+def _push_base(cwd: Path, toplevel: Path, head: str, base: Optional[str], remote_sha: str) -> Tuple[str, str]:
+    """Pre-push with a known remote SHA: the remote SHA wins; an explicit base may only widen.
+
+    The range a push publishes is ``merge-base(head, remote)..head``. An explicit base is used
+    only when ``merge-base(head, base)`` is an ancestor of (or equal to) that merge-base, so the
+    verified range contains every pushed commit; otherwise the push is refused (exit 3).
+    Design §9 D11.
+    """
+    _check_ref_text(remote_sha, "pre-push remote SHA")
+    remote = _rev(cwd, f"{remote_sha}^{{commit}}")
+    if not remote:
+        raise PatchIdError(
+            f"the remote SHA {remote_sha[:12]} of the pushed ref is not in the local repository",
+            "fetch the remote (git fetch <remote>), then push again",
+        )
+    head_sha = _rev(cwd, f"{head}^{{commit}}")
+    if not head_sha:
+        raise PatchIdError(f"head {head!r} does not resolve to a commit")
+    for source, ref in _explicit_bases(toplevel, base):
+        if ref is None:
+            continue
+        sha = _resolve_explicit(cwd, ref, source)
+        floor = _merge_base(cwd, head_sha, remote)
+        mine = _merge_base(cwd, head_sha, sha)
+        if floor is None or mine is None or not _is_ancestor(cwd, mine, floor):
+            raise BaseNarrowsPushError(
+                f"base {ref!r} from {source} narrows the pushed range: it would verify fewer commits than "
+                f"this push publishes (everything after the remote SHA {remote[:12]})",
+                f"remove the {source} override so the remote SHA is the base, or set it to a ref at or below "
+                f"the remote SHA; then record a verdict that covers every pushed commit",
+            )
+        return ref, sha
+    return remote_sha, remote
 
 
 def resolve_base_ref(
@@ -218,29 +288,18 @@ def resolve_base_ref(
 ) -> Tuple[str, str]:
     """Return ``(ref, commit_sha)`` of the base ref, in the §3.2 resolution order.
 
-    An explicitly configured base (``--base``, ``VERIFYSTACK_BASE``, ``gates.json
-    verdict.base``, a non-zero pre-push remote SHA) that does not resolve is an error;
-    it never falls through to a guessed base.
+    In the pre-push hook a non-zero remote SHA for the pushed ref comes first: ``--base``,
+    ``VERIFYSTACK_BASE`` and ``gates.json verdict.base`` may only widen the range it gives,
+    never narrow it (D11). Otherwise an explicitly configured base that does not resolve is an
+    error; it never falls through to a guessed base.
     """
     toplevel = repo_toplevel(cwd)
-    explicit: List[Tuple[str, Optional[str]]] = [
-        ("--base", base),
-        (BASE_ENV, os.environ.get(BASE_ENV) or None),
-        (f"{GATES_RELPATH.as_posix()} verdict.base", _gates_base(toplevel)),
-    ]
     if push_remote_sha and not _ZERO_SHA.match(push_remote_sha):
-        explicit.append(("pre-push remote SHA", push_remote_sha))
-    for source, ref in explicit:
+        return _push_base(cwd, toplevel, head, base, push_remote_sha)
+    for source, ref in _explicit_bases(toplevel, base):
         if ref is None:
             continue
-        _check_ref_text(ref, source)
-        sha = _rev(cwd, f"{ref}^{{commit}}")
-        if not sha:
-            raise PatchIdError(
-                f"base ref {ref!r} from {source} does not resolve to a commit; verifystack never guesses a base",
-                f"fetch it (git fetch) or fix {source}. " + BASE_REMEDIES,
-            )
-        return ref, sha
+        return ref, _resolve_explicit(cwd, ref, source)
 
     fallbacks: List[str] = []
     if head == "HEAD":

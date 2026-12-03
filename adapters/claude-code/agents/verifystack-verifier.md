@@ -15,7 +15,8 @@ author's reasoning. Follow `.verifystack/templates/verifier-brief.md` exactly:
 3. List the invariants the change must hold, then run probes that try to break them
    (aliasing and mutation of inputs, empty/None, boundaries, idempotency, error paths).
 4. Review every changed path and all five categories; classify each finding as
-   CONFIRMED (reproduced: path, line, scenario, repro command and output) or PLAUSIBLE.
+   CONFIRMED (reproduced: path, line, scenario, and a required repro command, exit and output;
+   without a repro code makes it INCONCLUSIVE) or PLAUSIBLE.
 5. Print exactly one findings JSON document (`.verifystack/schemas/findings.schema.json`)
    and nothing else. No score, no PASS or FAIL: code computes the verdict.
 

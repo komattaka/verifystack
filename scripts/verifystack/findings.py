@@ -19,6 +19,8 @@ from . import jsonschema_lite
 SCHEMA_ID = "verifystack/findings@1"
 SCHEMA_FILE = "findings.schema.json"
 VERDICT_SCHEMA_FILE = "verdict.schema.json"
+ATTESTATION_SCHEMA_FILE = "runner-attestation.schema.json"
+ATTESTATION_SCHEMA_ID = "verifystack/runner-attestation@1"
 CATEGORIES = ("correctness", "contract", "decision", "test_integrity", "hygiene_security")
 MIN_SCENARIO_CHARS = 20
 MAX_EXCERPT_LINES = 20

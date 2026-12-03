@@ -9,8 +9,10 @@ hooks work on Windows without ``bash`` on ``PATH``.
 - ``pre-commit``: ``vs gate --fast``; with ``verdict.enforce_at: "commit"`` also a valid
   PASS for the staged patch-id.
 - ``pre-push``: for every pushed ref that is not a deletion, a valid PASS for **that
-  ref's commit** (never ``HEAD``), with the base from the §3.2 resolution order (the
-  remote SHA when it is not all zeros). On failure it prints the exact next commands.
+  ref's commit** (never ``HEAD``). When the remote SHA is not all zeros it is the base, and
+  ``--base`` / ``VERIFYSTACK_BASE`` / ``gates.json verdict.base`` may only widen that range;
+  one that narrows it is refused with exit 3 (D11). A new ref uses the §3.2 order. On
+  failure it prints the exact next commands.
 - ``vs ci``: ``vs gate --full``, plus the committed-verdict check when
   ``verdict.storage: "committed"``; with local storage the change is never reported as
   verified (D1). There is no LLM in CI (D2).
@@ -43,6 +45,7 @@ SHIM_MARKER = "# verifystack git hook shim"
 LOCAL_SUFFIX = ".local"
 VS_RELPATH = (".verifystack", "scripts", "vs.py")
 _PATCH_ID_FILE = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?\.json$")
+_ATTESTATION_FILE = re.compile(r"^([0-9a-f]{40}(?:[0-9a-f]{24})?)\.runner\.json$")
 _SHA = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
 _ZERO = re.compile(r"^0+$")
 
@@ -411,13 +414,20 @@ def _check_push_update(
     label = f"{local_ref} ({local_sha[:12]}) -> {remote_ref}"
     try:
         binding, _ = patchid.compute(root, head=head, push_remote_sha=remote_sha)
+    except patchid.BaseNarrowsPushError as exc:
+        # D11: never print a remedy that narrows the range again; the fix is to widen or drop it.
+        print(f"verifystack: push blocked: {label}: config error: {exc.message}")
+        if exc.hint:
+            print(f"  hint: {exc.hint}")
+        return EXIT_CONFIG
     except patchid.PatchIdError as exc:
         print(f"verifystack: push blocked: {label}: INCONCLUSIVE: {exc.message}")
         if exc.hint:
             print(f"  hint: {exc.hint}")
         print("  next: make the base resolvable, then push again, e.g.:")
         print(f"    git fetch {_q(remote)}")
-        print(f"    {_vs_prefix()} patch-id --base <base-ref>    # or set VERIFYSTACK_BASE / gates.json verdict.base")
+        if _ZERO.match(remote_sha):  # a new ref: the base is the branch the work forks from
+            print(f"    {_vs_prefix()} patch-id --base origin/<branch-it-forks-from>")
         return EXIT_INCONCLUSIVE
     if binding.patch_id == patchid.EMPTY:
         print(f"verifystack: {label}: empty patch-id against {binding.base_ref}; nothing to verify")
@@ -495,21 +505,36 @@ def worse(a: int, b: int) -> int:
 
 
 def committed_verdict_problems(root: Path) -> List[str]:
-    """Every entry of ``.verifystack/verdicts/`` must be a schema-valid ``<patch_id>.json``."""
+    """Every entry of ``.verifystack/verdicts/`` must be a schema-valid ``<patch_id>.json``, or the
+    schema-valid runner attestation ``<patch_id>.runner.json`` of a verdict next to it (D12)."""
     vdir = root / verdict.VERDICTS_DIR
     if not vdir.exists():
         return []
     if not vdir.is_dir():
         return [f"{verdict.VERDICTS_DIR.as_posix()} is not a directory"]
     vschema = verdict.findings.load_schema(verdict.findings.VERDICT_SCHEMA_FILE)
+    aschema = verdict.findings.load_schema(verdict.findings.ATTESTATION_SCHEMA_FILE)
     problems: List[str] = []
     for entry in sorted(vdir.iterdir()):
         rel = (verdict.VERDICTS_DIR / entry.name).as_posix()
         if not entry.is_file() or entry.is_symlink():
             problems.append(f"{rel} is not a regular file")
             continue
+        att = _ATTESTATION_FILE.match(entry.name)
+        if att:
+            _, doc = verdict._read_json(entry)
+            if not isinstance(doc, dict):
+                problems.append(f"{rel} is not valid JSON")
+            elif verdict.jsonschema_lite.validate(doc, aschema):
+                errors = verdict.jsonschema_lite.validate(doc, aschema)
+                problems.append(f"{rel} is schema-invalid: " + "; ".join(errors[:3]))
+            elif doc.get("patch_id") != att.group(1):
+                problems.append(f"{rel} carries patch_id {doc.get('patch_id')}")
+            elif not (vdir / f"{att.group(1)}.json").is_file():
+                problems.append(f"{rel} has no verdict {att.group(1)}.json next to it")
+            continue
         if not _PATCH_ID_FILE.match(entry.name):
-            problems.append(f"{rel} is not named <patch_id>.json")
+            problems.append(f"{rel} is not named <patch_id>.json or <patch_id>.runner.json")
             continue
         _, doc = verdict._read_json(entry)
         if not isinstance(doc, dict):
@@ -558,6 +583,9 @@ def _ci_verdict_check(root: Path, base: Optional[str]) -> int:
     result = verdict.verify(root, binding)
     if result.ok:
         not_committed = _tracked_unchanged(root, rel)
+        att_rel = (verdict.VERDICTS_DIR / f"{binding.patch_id}.runner.json").as_posix()
+        if not not_committed and (root / att_rel).is_file():
+            not_committed = _tracked_unchanged(root, att_rel)
         if not_committed:
             print(f"verdict: INCONCLUSIVE -- {not_committed}")
             return EXIT_INCONCLUSIVE

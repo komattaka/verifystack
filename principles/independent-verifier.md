@@ -13,16 +13,25 @@ verdict; the verifier only emits findings, and its independence is checked where
   head, scope, the `vs diff` command, evidence paths, the required tier. Never hand it diff
   text or an author summary. It echoes the patch-id it computed; a different one is INCONCLUSIVE.
 - **R2 Fresh context, attested by the core.** `attested_by: vs` is set only when
-  `vs review --runner` launched the verifier and read its output itself. Every other path,
+  `vs review --runner` launched the verifier and read its output itself; it writes
+  `run/<patch-id>/runner.json`, whose digest the verdict carries, and `vs verdict check`
+  requires it (a hand-written `attested_by: vs` verdict is INCONCLUSIVE). Every other path,
   an in-session subagent included, is `attested_by: self` and carries a warning.
 - **R3 No writes to the author tree.** The runner starts the verifier in a disposable
-  detached worktree at the bound state and removes it afterwards. Any change to the author
-  tree during the run is INCONCLUSIVE. Tool read-only flags are added where they exist.
-  Honest limit: the core cannot stop a non-sandboxed verifier writing elsewhere or using the network.
+  detached worktree at the bound state and removes it afterwards. The verifier is not
+  writeless: it runs tests and probes, so it executes arbitrary code in that worktree. A
+  before/after snapshot makes any change to the author tree, to `.verifystack/run/` and
+  `verdicts/`, to local branches, the git config or the hooks INCONCLUSIVE. Honest limit:
+  the core cannot stop a non-sandboxed verifier writing outside the repository or to other
+  ignored files, or using the network.
 - **R4 No skip.** A small change gets a cheaper verifier tier, never no verifier. At the
   `high` tier the verifier must be at least the author tier and `attested_by: vs`.
 - **R5 Cross-family when required.** With `cross_family: true`, the verifier's model family
-  must differ from the author's (both self-declared and recorded).
+  must differ from the author's. For `attested_by: vs` it is the runner config's declared
+  `model_family`, never the verifier's own claim; without one the result is INCONCLUSIVE.
+- **Threat model.** The author agent is honest but careless: printed remedies and shortcuts
+  must never yield PASS for unreviewed code. A malicious local user with full repository
+  access is out of scope; the records are tamper-evidence, not signatures.
 - **Fail closed.** A non-zero or undocumented runner exit, a timeout, a refusal, a denied
   action, or output the extractor cannot parse is INCONCLUSIVE, never PASS.
 - **Native self-checks do not count.** A tool's built-in loop where a planner reviews its

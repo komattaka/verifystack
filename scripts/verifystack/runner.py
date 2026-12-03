@@ -31,9 +31,11 @@ any change to the author tree during the run. A denied tool call the verifier re
 from (the run finished with success and a structured findings document) is recorded as
 outcome ``recovered`` with its count; it does not void the run by itself, because the
 verdict rules still require that document to be schema-valid, bound to the patch-id and
-complete (every diff path, all five categories). Design §9 D9. Honest limit (R3): the core cannot stop a non-sandboxed
-verifier from writing outside the worktree or using the network; it detects writes to
-the author tree and fails closed.
+complete (every diff path, all five categories). Design §9 D9. Honest limit (R3, D14): the
+isolation is the disposable worktree plus a before/after snapshot of the author repository
+(see ``tree_snapshot`` for exactly what it covers); the core cannot stop a non-sandboxed
+verifier from running arbitrary code, writing outside the repository or using the network.
+Every run writes ``run/<patch-id>/runner.json``, whose sha256 the verdict carries (D12).
 """
 
 from __future__ import annotations
@@ -50,7 +52,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import findings, jsonschema_lite, patchid, profiles, review, verdict
+from . import KIT_VERSION, findings, jsonschema_lite, patchid, profiles, review, verdict
 
 EXTRACTORS = ("raw", "claude-json", "codex-last-message", "agy-json", "grok-json")
 RUNNER_KEYS = ("tool", "argv", "extract", "stdin", "model_family", "tiers", "timeout_seconds", "isolation")
@@ -337,8 +339,63 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _file_digest(path: Path) -> bytes:
+    try:
+        if path.is_symlink():
+            return b"<symlink>" + os.readlink(str(path)).encode("utf-8", "surrogateescape")
+        return _sha(path.read_bytes()).encode() if path.is_file() else b"<not a file>"
+    except OSError:
+        return b"<unreadable>"
+
+
+def _evidence_digest(root: Path) -> List[bytes]:
+    """Every file under verifystack's own outputs (run/, verdicts/), ignored or not (D14)."""
+    parts: List[bytes] = []
+    for rel_dir in (verdict.RUN_DIR, verdict.VERDICTS_DIR):
+        base = root / rel_dir
+        if not base.is_dir():
+            parts.append(rel_dir.as_posix().encode() + b"\0<absent>")
+            continue
+        for dirpath, dirnames, filenames in os.walk(str(base)):  # never follows symlinked dirs
+            dirnames.sort()
+            here = Path(dirpath)
+            parts.append(here.relative_to(root).as_posix().encode("utf-8", "surrogateescape") + b"/")
+            for name in sorted(filenames + [d for d in dirnames if (here / d).is_symlink()]):
+                path = here / name
+                rel = path.relative_to(root).as_posix().encode("utf-8", "surrogateescape")
+                parts.append(rel + b"\0" + _file_digest(path))
+    return parts
+
+
+def _git_admin_digest(root: Path) -> List[bytes]:
+    """Local branches, the shared config, and the hooks: what would let a write in the verifier's
+    worktree change the author's enforcement (``core.hooksPath``, a replaced pre-push hook) (D14)."""
+    parts: List[bytes] = []
+    proc = _git(root, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads")
+    parts.append(b"refs\0" + str(proc.returncode).encode() + b"\0" + proc.stdout)
+    proc = _git(root, "rev-parse", "--git-common-dir")
+    common = Path(proc.stdout.decode("utf-8", "surrogateescape").strip() or ".git")
+    if not common.is_absolute():
+        common = root / common
+    parts.append(b"config\0" + _file_digest(common / "config"))
+    hooks = common / "hooks"
+    if hooks.is_dir():
+        for path in sorted(hooks.iterdir()):
+            parts.append(b"hooks/" + path.name.encode("utf-8", "surrogateescape") + b"\0" + _file_digest(path))
+    return parts
+
+
 def tree_snapshot(root: Path) -> str:
-    """A digest of the author tree: HEAD, the index, and the content of every changed path."""
+    """A digest of the author tree and of what can change its verdicts or enforcement (R3, D14).
+
+    Covered: HEAD, the index, the content of every changed or untracked (non-ignored) path,
+    every file under ``.verifystack/run/`` and ``.verifystack/verdicts/`` (ignored or not), the
+    local branches, the shared git config and the hooks directory. Not covered, by design: other
+    ignored files (build outputs, caches, ``.env``, IDE state): they are in no commit, so they
+    cannot change the patch-id-bound code, and covering them would let any IDE or dev server
+    void a review. Also not covered: writes outside the repository, the network, other worktrees,
+    remote-tracking refs and tags (background fetches move them), and the object store.
+    """
     parts: List[bytes] = []
     for args in (
         ("rev-parse", "--verify", "--quiet", "HEAD"),
@@ -358,6 +415,8 @@ def tree_snapshot(root: Path) -> str:
                 except OSError:
                     content = b"<unreadable>"
                 parts.append(entry + b"\0" + _sha(content).encode())
+    parts.extend(_evidence_digest(root))
+    parts.extend(_git_admin_digest(root))
     return _sha(b"\n".join(parts))
 
 
@@ -491,6 +550,50 @@ def _apply_launch_facts(raw: bytes, rcfg: RunnerConfig, tier: Optional[str], mod
     return _dump(obj)
 
 
+def write_attestation(
+    root: Path, cfg: verdict.VerdictConfig, binding: patchid.Binding, rcfg: RunnerConfig,
+    record: Dict[str, Any], result: "Launch", last_bytes: Optional[bytes], findings_sha256: Optional[str],
+    tier: Optional[str], model: Optional[str],
+) -> str:
+    """Write ``run/<patch-id>/runner.json`` (plus the committed copy) and return its sha256 (D12).
+
+    Only this path writes the record; ``vs verdict check`` requires it for ``attested_by: vs``.
+    It is tamper-evidence against careless or agent edits, not a signature.
+    """
+    att: Dict[str, Any] = {
+        "schema": findings.ATTESTATION_SCHEMA_ID,
+        "kit_version": KIT_VERSION,
+        "patch_id": binding.patch_id,
+        "head_tree": binding.head_tree,
+        "tool": rcfg.tool,
+        "extract": rcfg.extract,
+        "model_family": rcfg.model_family,
+        "tier": tier,
+        "model": model,
+        "exit": record["exit"],
+        "status": record["status"],
+        "outcome": record["outcome"],
+        "stdout_sha256": _sha(result.stdout),
+        "stderr_sha256": _sha(result.stderr),
+        "last_message_sha256": _sha(last_bytes) if last_bytes is not None else None,
+        "findings_sha256": findings_sha256,
+        "created_at": verdict._now(),
+    }
+    if "denials" in record:
+        att["denials"] = record["denials"]
+    problems = jsonschema_lite.validate(att, findings.load_schema(findings.ATTESTATION_SCHEMA_FILE))
+    if problems:  # a core defect, never a pass
+        raise verdict.ConfigError("internal error: the runner attestation is schema-invalid: " + "; ".join(problems[:3]))
+    local = verdict.attestation_path(root, binding.patch_id, committed=False)
+    verdict._write_json(local, att)
+    raw = local.read_bytes()
+    if cfg.storage == "committed":
+        committed = verdict.attestation_path(root, binding.patch_id, committed=True)
+        committed.parent.mkdir(parents=True, exist_ok=True)
+        committed.write_bytes(raw)
+    return _sha(raw)
+
+
 def run(
     cwd: Path,
     author: Dict[str, str],
@@ -592,17 +695,22 @@ def run(
         if stored.is_file():
             stored.unlink()  # a findings file from an earlier round must not stand in for this one
         fdoc = findings.parse(None, fschema, f"no findings from the runner: {ext.outcome}: {ext.detail}")
-    record = {
+    record: Dict[str, Any] = {
         "exit": result.exit_code,
         "status": ext.status,
         "outcome": ext.outcome,
         "tool": rcfg.tool,
         "extract": rcfg.extract,
         "stdout_sha256": _sha(result.stdout),
+        "model_family": rcfg.model_family,  # declared by the runner config, never the verifier (D15)
     }
     if ext.outcome == "recovered":
         record["denials"] = ext.denials
     try:
+        record["attestation_sha256"] = write_attestation(
+            root, cfg, binding, rcfg, record, result, last_bytes, fdoc.sha256,
+            launch_tier if spec else None, spec.get("model") if spec else None,
+        )
         doc, outcome = verdict.build_document(
             root, binding, cfg, fdoc, author, vschema, runner=record, attested_by="vs", isolation=rcfg.isolation
         )

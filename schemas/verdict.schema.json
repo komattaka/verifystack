@@ -78,7 +78,9 @@
         "denials": {"type": "integer", "minimum": 1},
         "tool": {"type": "string", "minLength": 1},
         "extract": {"enum": ["raw", "claude-json", "codex-last-message", "agy-json", "grok-json"]},
-        "stdout_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+        "stdout_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "model_family": {"type": ["string", "null"]},
+        "attestation_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
       }
     },
     "round": {"type": ["integer", "null"], "minimum": 1},

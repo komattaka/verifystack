@@ -46,13 +46,17 @@
         "required": ["id", "status", "category", "root_cause", "scenario"],
         "properties": {
           "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$"},
-          "status": {"enum": ["CONFIRMED", "PLAUSIBLE"]},
+          "status": {
+            "description": "CONFIRMED only with a reproduction you ran (repro required); PLAUSIBLE otherwise.",
+            "enum": ["CONFIRMED", "PLAUSIBLE"]
+          },
           "category": {"enum": ["correctness", "contract", "decision", "test_integrity", "hygiene_security"]},
           "root_cause": {"type": "string", "maxLength": 64, "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"},
           "path": {"type": ["string", "null"], "maxLength": 4096},
           "line": {"type": ["integer", "null"], "minimum": 1},
           "scenario": {"type": "string", "minLength": 1, "maxLength": 2000},
           "repro": {
+            "description": "Required when status is CONFIRMED: the reproduction you ran (command, its exit code, and the observed wrong output). A CONFIRMED finding without it, or with an empty command or output_excerpt, is downgraded by code to INCONCLUSIVE (never FAIL). Use PLAUSIBLE when you could not reproduce.",
             "type": "object",
             "additionalProperties": false,
             "required": ["command", "exit", "output_excerpt"],

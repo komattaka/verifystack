@@ -11,6 +11,7 @@
   ],
   "extract": "codex-last-message",
   "stdin": "brief",
+  "model_family": "gpt",
   "timeout_seconds": 1800,
   "isolation": "worktree+sandbox-workspace-write"
 }

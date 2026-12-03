@@ -7,6 +7,7 @@
   ],
   "extract": "agy-json",
   "stdin": "none",
+  "model_family": "gemini",
   "timeout_seconds": 1800,
   "isolation": "worktree"
 }

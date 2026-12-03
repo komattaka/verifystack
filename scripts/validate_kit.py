@@ -226,7 +226,7 @@ def check_python_compile(kit_root: Path) -> list[str]:
     return errors
 
 
-REQUIRED_SCHEMAS = ("findings.schema.json", "verdict.schema.json")
+REQUIRED_SCHEMAS = ("findings.schema.json", "verdict.schema.json", "runner-attestation.schema.json")
 
 
 def check_schemas(kit_root: Path) -> list[str]:

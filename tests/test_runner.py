@@ -57,7 +57,9 @@ paths = sorted({l[6:] for l in diff.splitlines() if l.startswith(("+++ b/", "---
 items = []
 if mode == "confirmed":
     items = [{"id": "F1", "status": "CONFIRMED", "category": "correctness", "root_cause": "round-half",
-              "path": "src/rate.py", "line": 2, "scenario": "rate(0.125) returns 0.12; expected 0.13 (half up)"}]
+              "path": "src/rate.py", "line": 2, "scenario": "rate(0.125) returns 0.12; expected 0.13 (half up)",
+              "repro": {"command": "python -c 'from src.rate import rate; print(rate(0.125))'", "exit": 0,
+                        "output_excerpt": "0.12"}}]
 doc = {"schema": "verifystack/findings@1", "patch_id": pid,
        "verifier": {"tool": "self-claimed", "model": "self-claimed", "model_family": "self", "tier": "light"},
        "coverage": {"paths_reviewed": paths, "categories_checked": %(cats)s},
@@ -70,6 +72,19 @@ if mode == "write":  # the verifier writes in its own (disposable) tree
     os.remove("src/other.py")
 if mode == "tamper":  # the verifier escapes and writes the author tree
     Path(sys.argv[2], "src", "rate.py").write_text("tampered")
+if mode == "tamper-ignored":  # an ignored build output in the author tree (outside the snapshot, D14)
+    Path(sys.argv[2], "build").mkdir(exist_ok=True)
+    Path(sys.argv[2], "build", "cache.txt").write_text("written by the verifier")
+if mode == "tamper-evidence":  # vs's own ignored evidence in the author tree
+    Path(sys.argv[2], ".verifystack", "run", pid, "layer1.json").write_text("{}")
+if mode == "tamper-verdicts":
+    Path(sys.argv[2], ".verifystack", "verdicts").mkdir(parents=True, exist_ok=True)
+    Path(sys.argv[2], ".verifystack", "verdicts", "planted.json").write_text("{}")
+if mode == "tamper-ref":  # a local branch in the author repository, not the checked-out one
+    subprocess.run(["git", "-C", sys.argv[2], "branch", "verifier-was-here"], check=True, capture_output=True)
+if mode == "tamper-hookspath":  # the shared config: would switch off the author's git hooks
+    subprocess.run(["git", "-C", sys.argv[2], "config", "core.hooksPath", "/nonexistent"], check=True,
+                   capture_output=True)
 if mode == "sleep":
     time.sleep(60)
 if mode == "garbage":
@@ -128,15 +143,17 @@ class RunnerRepoCase(RepoCase):
 
     def configure(self, mode: str, extract: str = "raw", extra_argv: Optional[List[str]] = None,
                   stdin: str = "brief", tiers: bool = True, timeout: int = 600, commit: bool = True,
-                  enforce_at: Optional[str] = None) -> None:
+                  enforce_at: Optional[str] = None, storage: Optional[str] = None,
+                  model_family: Optional[str] = "fam-v") -> None:
         cfg: Dict[str, Any] = {
             "tool": "fake",
             "argv": ["python", str(self.fake), mode] + (extra_argv or []) + ["--model={model}"],
             "extract": extract,
             "stdin": stdin,
-            "model_family": "fam-v",
             "timeout_seconds": timeout,
         }
+        if model_family is not None:
+            cfg["model_family"] = model_family
         if tiers:
             cfg["tiers"] = {t: {"model": f"fake-{t}", "effort": "low"} for t in ("light", "standard", "high")}
         else:
@@ -144,6 +161,8 @@ class RunnerRepoCase(RepoCase):
         gates: Dict[str, Any] = {"quality_gate_commands": [], "verdict": {"runner": cfg}}
         if enforce_at:
             gates["verdict"]["enforce_at"] = enforce_at
+        if storage:
+            gates["verdict"]["storage"] = storage
         self.write(".verifystack/gates.json", (json.dumps(gates, indent=2) + "\n").encode("utf-8"))
         if commit:
             self.commit("configure runner")

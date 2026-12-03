@@ -20,8 +20,19 @@ the verifier: it is `attested_by: self` at most and INCONCLUSIVE at the high tie
 
 Runner placeholders: `{worktree}`, `{schema}`, `{schema_json}`, `{model}`, `{effort}`
 (from the profile `tiers`, `.verifystack/profile.yaml`), `{prompt}` (the full brief), `{last_message}`. Extractors fail closed:
-any exit other than 0, a timeout, a refusal, a denial, unparseable output or a write to
-the author tree is INCONCLUSIVE. Windows: hook commands use `py -3` instead of `python3`.
+any exit other than 0, a timeout, a refusal, a denial, unparseable output or a write the
+author-repository snapshot covers (design §9 D14) is INCONCLUSIVE. Windows: hook commands use `py -3` instead of `python3`.
+
+**Isolation, as built.** No shipped runner is a writeless reviewer: each runs tests and
+probes, so it executes arbitrary code inside the disposable worktree. What holds is the
+worktree plus a before/after snapshot of the author repository (tracked and untracked
+files, `.verifystack/run/` and `verdicts/`, local branches, git config, hooks). Not
+covered: writes outside the repository, other ignored files, the network.
+
+**`model_family`** in each `runner.json` is the family the verifier CLI runs (`claude`,
+`gpt`, `grok`, `gemini`). With `cross_family` required, an attested verdict uses this
+declared value, never the verifier's self-report; a runner without it is INCONCLUSIVE
+(D15). Change it if you point the CLI at another vendor's model.
 
 Per tool: [Claude Code](claude-code/README.md), [Codex](codex/README.md),
 [Grok Build](grok-build/README.md), [Antigravity](antigravity/README.md).

@@ -104,7 +104,7 @@ python3 .verifystack/scripts/vs.py hooks install --chain  # keep an existing hoo
 python3 .verifystack/scripts/vs.py ci --base origin/main  # any CI: full gate (+ committed verdict check)
 ```
 - Shims are ~10-line Python files in `$(git rev-parse --git-common-dir)/hooks/` that re-exec `.verifystack/scripts/vs.py hook <name>` with the interpreter that installed them, so no `bash` is needed (Windows included). An existing hook or a set `core.hooksPath` makes install refuse.
-- `pre-commit` runs `vs gate --fast` (plus a staged-verdict check when `verdict.enforce_at` is `"commit"`); `pre-push` requires a valid PASS verdict for each pushed ref's own commit and prints the exact next commands when it blocks.
+- `pre-commit` runs `vs gate --fast` (plus a staged-verdict check when `verdict.enforce_at` is `"commit"`); `pre-push` requires a valid PASS verdict for each pushed ref's own commit, with the remote SHA as the base (`--base` / `VERIFYSTACK_BASE` / `gates.json verdict.base` may only widen that range; one that narrows it exits 3), and prints the exact next commands when it blocks.
 - `vs ci` checks the verdict only with `verdict.storage: "committed"`; with the default local storage CI re-runs the full gate and never reports the change as verified. Example workflow: [github-actions.verifystack.yml](templates/ci/github-actions.verifystack.yml).
 
 ### 4. Independent Verifier and Tool Parity
@@ -114,12 +114,13 @@ python3 .verifystack/scripts/vs.py ci --base origin/main  # any CI: full gate (+
 |---|---|---|---|---|
 | Gates, patch-id, verdict, git hooks, `vs ci` (guarantee) | core | core | core | core |
 | Headless runner (`attested_by: vs`) | `claude -p --json-schema` | `codex exec --output-schema` | `grok -p`; output shape undocumented, so only a bare findings document passes | `agy -p --json-schema`; exits 0 on a denial, so `status` is checked |
-| Runner permissions (reads, tests and probes in the worktree) | tools allowlist + `dontAsk`, no Edit/Write | OS sandbox `workspace-write` on the worktree | none (deny rules in `.grok/config.toml`) | none |
-| Write isolation for every runner | disposable worktree; author-tree changes are INCONCLUSIVE | same | same | same |
+| Runner permissions (reads, tests and probes in the worktree) | tools allowlist + `dontAsk`; Write only under `.verifystack-probe/`; interpreters allowed, so arbitrary code in the worktree | OS sandbox `workspace-write` on the worktree | none (deny rules in `.grok/config.toml`) | none |
+| Write isolation for every runner | disposable worktree + before/after snapshot of the author repository (files, `.verifystack/run/` and `verdicts/`, local branches, git config, hooks); a covered change is INCONCLUSIVE | same | same | same |
+| Attestation | `run/<patch-id>/runner.json`, digest in the verdict; a hand-written `attested_by: vs` verdict is INCONCLUSIVE | same | same | same |
 | In-session verifier (`attested_by: self`) | `.claude/agents/` | `.codex/agents/*.toml` | `.grok/agents/` (`readonly: true`) | `.agents/agents/` |
 | End-of-turn hook (non-blocking; `--block` opt-in) | Stop | Stop | `stop` with `failClosed: true` | Stop |
 
-Unverified vendor details are marked in each adapter README; they can only make a run INCONCLUSIVE, never PASS.
+Unverified vendor details are marked in each adapter README; they can only make a run INCONCLUSIVE, never PASS. No runner is a writeless reviewer: the isolation is the disposable worktree plus the snapshot. Threat model: the author agent is honest but careless (it may follow a printed remedy or a shortcut); a malicious local user with full repository access is out of scope, and the attestation record is tamper-evidence, not a signature (design §9 D11-D15).
 
 ### 5. Behavioral Evaluation (`trace-eval`): Online Telemetry vs. Offline 10–15-Trial Replay
 Prompt rules and new LLM versions suffer from stochastic variance; 1–2 heterogeneous tasks are not enough to judge a model upgrade:

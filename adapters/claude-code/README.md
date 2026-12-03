@@ -19,9 +19,12 @@ finding by running something. So Bash allows read-only commands (`cat`, `ls`, `h
 `tail`, `wc`, `grep`, read-only `git`), `vs diff`, `vs patch-id`, `vs gate`, and test and
 probe runners (`python3`, `python`, `pytest`, `node`, `npm test`, `go test`, `cargo test`).
 Add the executables of your own `gates.json` commands. An allowed interpreter can run any
-code, so this list reduces denials; it is not a security boundary. What does hold:
+code, so the verifier can execute arbitrary code inside the disposable worktree: this list
+reduces denials; it is not a security boundary. What does hold:
 - the run is in a disposable detached worktree, so tests and probes write only there (R3);
-- any change to the author tree fails the run closed (INCONCLUSIVE);
+- any change the author-repository snapshot covers fails the run closed (INCONCLUSIVE):
+  tracked and untracked files, `.verifystack/run/` and `verdicts/`, local branches, git
+  config and hooks (design §9 D14; other ignored files are not covered);
 - the Write tool is granted only for `.verifystack-probe/**` inside that worktree
   (`Edit(/.verifystack-probe/**)`: Claude Code checks Write against `Edit(path)` rules, and a
   `/path` rule from a CLI flag is anchored at the primary working directory, the worktree);

@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "verifystack/runner-attestation@1",
+  "title": "verifystack runner attestation",
+  "description": "Written by `vs review --runner` only, to .verifystack/run/<patch-id>/runner.json (and, with storage committed, .verifystack/verdicts/<patch-id>.runner.json). Its sha256 is runner.attestation_sha256 in the verdict. Tamper-evidence against careless or agent edits, not a signature (design v0.5 §9 D12).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema", "kit_version", "patch_id", "head_tree", "tool", "extract", "model_family", "tier", "model",
+    "exit", "status", "outcome", "stdout_sha256", "stderr_sha256", "last_message_sha256", "findings_sha256",
+    "created_at"
+  ],
+  "properties": {
+    "schema": {"const": "verifystack/runner-attestation@1"},
+    "kit_version": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"},
+    "patch_id": {"type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"},
+    "head_tree": {"type": "string", "pattern": "^[0-9a-f]{40,64}$"},
+    "tool": {"type": "string", "minLength": 1},
+    "extract": {"enum": ["raw", "claude-json", "codex-last-message", "agy-json", "grok-json"]},
+    "model_family": {"type": ["string", "null"], "minLength": 1},
+    "tier": {"enum": ["light", "standard", "high", null]},
+    "model": {"type": ["string", "null"], "minLength": 1},
+    "exit": {"type": ["integer", "null"]},
+    "status": {"type": ["string", "null"]},
+    "outcome": {"enum": ["ok", "recovered", "refused", "denied", "error", "unparseable"]},
+    "denials": {"type": "integer", "minimum": 1},
+    "stdout_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "stderr_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "last_message_sha256": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+    "findings_sha256": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+    "created_at": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"}
+  }
+}

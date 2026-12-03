@@ -10,6 +10,7 @@ evidence is never a pass, and there is no override.
 patch-id agree, it is schema-valid, recomputing it from the stored inputs gives the stored
 result (a hand edit makes it stale), ``gates_sha256`` matches the current ``gates.json``,
 the kit version is supported, and the verdict is PASS. A same-patch-id rebase reuses it.
+An ``attested_by: vs`` verdict also needs the runner attestation record (D12).
 """
 
 from __future__ import annotations
@@ -313,8 +314,26 @@ class Citations:
 Citer = Callable[[object, object], Optional[str]]
 
 
+def repro_problem(repro: object) -> Optional[str]:
+    """Why a CONFIRMED finding's ``repro`` is not a reproduction record, or None (D13).
+
+    The record is not re-run (``--rerun-repro`` is a later opt-in); a CONFIRMED finding without
+    one is a guess, so it is INCONCLUSIVE, never FAIL.
+    """
+    if not isinstance(repro, dict):
+        return "CONFIRMED needs repro {command, exit, output_excerpt} (a reproduction that was run)"
+    command, code, excerpt = repro.get("command"), repro.get("exit"), repro.get("output_excerpt")
+    if not isinstance(command, str) or not command.strip():
+        return "repro.command is empty"
+    if isinstance(code, bool) or not isinstance(code, int):
+        return "repro.exit is not an integer"
+    if not isinstance(excerpt, str) or not excerpt.strip():
+        return "repro.output_excerpt is empty (no observed output)"
+    return None
+
+
 def classify(item: Dict[str, Any], citer: Citer, threat_bound: bool) -> Tuple[str, Optional[str]]:
-    """Final class of one finding (§3.1 steps 1-3)."""
+    """Final class of one finding (§3.1 steps 1-3, plus the D13 repro requirement)."""
     if item.get("status") != "CONFIRMED":
         return "PLAUSIBLE", None
     if item.get("path") is None or item.get("line") is None:
@@ -322,6 +341,8 @@ def classify(item: Dict[str, Any], citer: Citer, threat_bound: bool) -> Tuple[st
     reason = citer(item.get("path"), item.get("line"))
     if reason is None and len(str(item.get("scenario", "")).strip()) < findings.MIN_SCENARIO_CHARS:
         reason = f"scenario shorter than {findings.MIN_SCENARIO_CHARS} characters (no concrete trace)"
+    if reason is None:
+        reason = repro_problem(item.get("repro"))
     if reason is not None:
         return "INCONCLUSIVE", reason
     if threat_bound and item.get("in_threat_model") is False:
@@ -433,10 +454,20 @@ def compute(doc: Dict[str, Any], gates_sha256: Optional[str], citer: Citer) -> O
         if TIER_RANK.get(vt, -1) < TIER_RANK.get(rt, len(TIERS)):
             add("INCONCLUSIVE", f"verifier tier {vt} is below the required tier {rt}")
         if doc.get("cross_family_required"):
-            vf = str(verifier.get("model_family") or "").strip().lower()
-            af = str(author.get("model_family") or "").strip().lower()
-            if not vf or not af or vf == "unknown" or af == "unknown" or vf == af:
-                add("INCONCLUSIVE", f"cross_family required: verifier family {vf or '?'} vs author family {af or '?'}")
+            runner_rec = doc.get("runner") if isinstance(doc.get("runner"), dict) else {}
+            if verifier.get("attested_by") == "vs" and not runner_rec.get("model_family"):
+                # D15: a launched verifier's family comes from the runner config, never its own claim
+                add(
+                    "INCONCLUSIVE",
+                    "cross_family required: the verifier family is not declared by the runner config "
+                    "(gates.json verdict.runner.model_family); the verifier's self-reported family is not trusted",
+                )
+            else:
+                declared = runner_rec.get("model_family") if verifier.get("attested_by") == "vs" else None
+                vf = str(declared or verifier.get("model_family") or "").strip().lower()
+                af = str(author.get("model_family") or "").strip().lower()
+                if not vf or not af or vf == "unknown" or af == "unknown" or vf == af:
+                    add("INCONCLUSIVE", f"cross_family required: verifier family {vf or '?'} vs author family {af or '?'}")
         if rt == "high":  # D5
             if TIER_RANK.get(vt, -1) < TIER_RANK.get(at, len(TIERS)):
                 add("INCONCLUSIVE", f"required tier high: verifier tier {vt} is below the author tier {at}")
@@ -462,6 +493,9 @@ def compute(doc: Dict[str, Any], gates_sha256: Optional[str], citer: Citer) -> O
         )
     if verifier.get("attested_by") == "vs" and not isinstance(runner, dict):
         add("INCONCLUSIVE", "attested_by vs without a runner record")
+    elif verifier.get("attested_by") == "vs" and not runner.get("attestation_sha256"):
+        # D12: only `vs review --runner` writes the attestation record this digest binds
+        add("INCONCLUSIVE", "attested_by vs without a runner attestation digest (runner.attestation_sha256)")
 
     if verifier.get("attested_by") != "vs":
         warnings.append("verifier attested_by self: not launched by `vs review --runner`; independence is self-declared")
@@ -681,6 +715,67 @@ def _kit_supported(version: str) -> bool:
     return (major, minor) in SUPPORTED_KIT
 
 
+# Fields of the verdict's runner record that must equal the attestation record (D12).
+ATTESTED_RUNNER_FIELDS = ("tool", "extract", "model_family", "exit", "status", "outcome", "stdout_sha256", "denials")
+
+
+def attestation_path(repo_root: Path, patch_id: str, committed: bool) -> Path:
+    """``run/<patch-id>/runner.json`` (local) or ``verdicts/<patch-id>.runner.json`` (committed)."""
+    if committed:
+        return repo_root / VERDICTS_DIR / f"{patch_id}.runner.json"
+    return run_dir(repo_root, patch_id) / "runner.json"
+
+
+def attestation_problems(repo_root: Path, doc: Dict[str, Any], cfg: VerdictConfig) -> List[str]:
+    """Why an ``attested_by: vs`` verdict is not backed by the record `vs review --runner` wrote.
+
+    The chain: verdict ``runner.attestation_sha256`` = sha256 of the record; the record names the
+    patch-id, head tree, runner facts, and the digests of the raw stdout and of the findings
+    document. With local storage the record and ``runner.stdout`` in ``run/<patch-id>/`` are
+    required; with committed storage the committed ``verdicts/<patch-id>.runner.json`` is (CI has
+    no run/), and a local run/ copy, when present, must be the same bytes. Tamper-evidence
+    against careless or agent edits, not a signature: a user who rewrites every link by hand is
+    out of scope (D12).
+    """
+    patch = doc["patch_id"]
+    runner_rec = doc["runner"]
+    digest = runner_rec.get("attestation_sha256")
+    if not digest:
+        return []  # compute() already makes this INCONCLUSIVE
+    committed = cfg.storage == "committed"
+    primary = attestation_path(repo_root, patch, committed)
+    rel = primary.relative_to(repo_root).as_posix()
+    if not primary.is_file():
+        return [f"runner attestation {rel} is missing: attested_by vs needs the record `vs review --runner` wrote"]
+    raw = primary.read_bytes()
+    problems: List[str] = []
+    if hashlib.sha256(raw).hexdigest() != digest:
+        return [f"runner attestation {rel} does not match the verdict's runner.attestation_sha256"]
+    if committed:
+        local = attestation_path(repo_root, patch, False)
+        if local.is_file() and local.read_bytes() != raw:
+            problems.append(f"runner attestation {local.relative_to(repo_root).as_posix()} differs from {rel}")
+    _, rec = _read_json(primary)
+    schema = findings.load_schema(findings.ATTESTATION_SCHEMA_FILE)
+    errors = jsonschema_lite.validate(rec, schema) if isinstance(rec, dict) else ["not a JSON object"]
+    if errors:
+        return problems + [f"runner attestation {rel} is invalid: " + "; ".join(errors[:3])]
+    if rec["patch_id"] != patch or rec["head_tree"] != doc["head_tree"]:
+        problems.append(f"runner attestation {rel} is for another patch-id or head tree")
+    for key in ATTESTED_RUNNER_FIELDS:
+        if not jsonschema_lite.json_equal(rec.get(key), runner_rec.get(key)):
+            problems.append(f"runner attestation {rel}: {key} differs from the verdict's runner record")
+    if rec["findings_sha256"] != doc["findings_document"]["sha256"]:
+        problems.append(f"runner attestation {rel}: findings_sha256 differs from the verdict's findings document")
+    if not committed:
+        rdir = run_dir(repo_root, patch)
+        if not (rdir / "runner.stdout").is_file():
+            problems.append("runner attestation: .verifystack/run/<patch-id>/runner.stdout is missing")
+        if rec["findings_sha256"] is not None and not (rdir / "findings.json").is_file():
+            problems.append("runner attestation: .verifystack/run/<patch-id>/findings.json is missing")
+    return problems
+
+
 def verify(repo_root: Path, binding: patchid.Binding) -> CheckResult:
     """Validate ``verdicts/<patch-id>.json`` against the current state (used by check and hooks)."""
     patch = binding.patch_id
@@ -766,6 +861,8 @@ def verify(repo_root: Path, binding: patchid.Binding) -> CheckResult:
     if isinstance(runner_rec, dict) and runner_rec.get("stdout_sha256") and stdout_file.is_file():
         if hashlib.sha256(stdout_file.read_bytes()).hexdigest() != runner_rec["stdout_sha256"]:
             problems.append("stored runner.stdout_sha256 differs from .verifystack/run/<patch-id>/runner.stdout")
+    if doc["verifier"]["attested_by"] == "vs" and isinstance(runner_rec, dict):
+        problems.extend(attestation_problems(repo_root, doc, cfg))
 
     citer = Citations(repo_root, binding, stats.paths, cfg)
     outcome = compute(doc, cfg.gates_sha256, citer)
