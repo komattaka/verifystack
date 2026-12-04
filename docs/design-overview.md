@@ -70,3 +70,5 @@ portable core  vs.py: gate / patch-id / review / verdict      (guarantee; stdlib
 - The author's experience operating an LLM-based security-review system: evidence-bound findings, patch-id-bound reviews, an independent read-only verifier, tier routing.
 
 Details: [v0.5 design](design/v0.5-fusion.md) (decisions D1-D15 in §9).
+
+Next: [v0.6 benchmark plan](design/v0.6-benchmark.md) (draft).

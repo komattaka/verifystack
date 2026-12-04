@@ -70,3 +70,5 @@ portable core  vs.py: gate / patch-id / review / verdict     (保証。stdlib Py
 - 著者が LLM ベースのセキュリティレビューシステムを運用した経験(証拠付き finding、patch-id 束縛レビュー、独立した読み取り専用検証者、tier ルーティング)。
 
 詳細: [v0.5 設計書](design/v0.5-fusion.md)(決定 D1-D15 は §9)
+
+次: [v0.6 ベンチマーク計画](design/v0.6-benchmark.md)(ドラフト、英語)。
