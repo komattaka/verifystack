@@ -135,19 +135,94 @@ class StagedAndCommitTests(GitRepoCase):
 class ReadOnlyGitDirTests(GitRepoCase):
     """A verifier in the Codex workspace-write sandbox cannot create index.lock (recorded, codex 0.167.0)."""
 
+    def _lock_failure_expected(self, cwd: Optional[Path] = None, env: Optional[Dict[str, str]] = None) -> None:
+        proc = subprocess.run(
+            ["git", "write-tree"], cwd=str(cwd or self.repo), env=env or self.env, capture_output=True
+        )
+        self.assertNotEqual(proc.returncode, 0, "the fixture must reproduce the lock failure")
+        self.assertIn(b"index.lock", proc.stderr)
+
+    def _lock_git_dir(self) -> None:
+        gitdir = self.repo / ".git"
+        gitdir.chmod(0o555)  # no new files in the git dir: `git write-tree` cannot take index.lock
+        self.addCleanup(gitdir.chmod, 0o755)
+
     @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "needs POSIX permissions, not root")
     def test_staged_binding_survives_an_unlockable_git_dir(self) -> None:
         self.seed()
         self.write("src/a.txt", _lines(41))
         self.git("add", "-A")
-        expected = self.pid(staged=True)
-        gitdir = self.repo / ".git"
-        gitdir.chmod(0o555)  # no new files in the git dir: `git write-tree` cannot take index.lock
-        self.addCleanup(gitdir.chmod, 0o755)
-        proc = subprocess.run(["git", "write-tree"], cwd=str(self.repo), env=self.env, capture_output=True)
-        self.assertNotEqual(proc.returncode, 0, "the fixture must reproduce the lock failure")
-        self.assertIn(b"index.lock", proc.stderr)
-        self.assertEqual(self.pid(staged=True), expected)
+        self.pid(staged=True)  # a plain write-tree: the index now carries a valid cache-tree
+        self.write("src/a.txt", _lines(42))  # stage more afterwards: the root tree must be recomputed
+        self.write("src/new.txt", b"fresh\n")
+        self.git("add", "-A")
+        self._lock_git_dir()
+        self._lock_failure_expected()
+        fallback = self.pid(staged=True)
+        (self.repo / ".git").chmod(0o755)
+        self.assertEqual(fallback, self.pid(staged=True))  # same id as with a writable git dir
+        self.assertNotEqual(fallback, patchid.EMPTY)
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "needs POSIX permissions, not root")
+    def test_relative_git_index_file_from_a_subdirectory_matches_git(self) -> None:
+        self.seed()
+        sub = self.repo / "src"
+        idxdir = self.repo / "idxdir"  # git resolves a relative GIT_INDEX_FILE against the top level
+        idxdir.mkdir()
+        env = dict(self.env, GIT_INDEX_FILE="idxdir/index")
+        subprocess.run(["git", "read-tree", "HEAD"], cwd=str(sub), env=env, check=True)
+        self.write("src/a.txt", _lines(43))
+        subprocess.run(["git", "add", "-A", "."], cwd=str(sub), env=env, check=True)
+        with mock.patch.dict(os.environ, {"GIT_INDEX_FILE": "idxdir/index"}):
+            expected = self.pid(cwd=sub, staged=True)  # idxdir is writable: plain write-tree
+            self.assertNotEqual(expected, patchid.EMPTY)
+            idxdir.chmod(0o555)  # the lock for idxdir/index cannot be created
+            self.addCleanup(idxdir.chmod, 0o755)
+            self._lock_failure_expected(cwd=sub, env=env)
+            self.assertEqual(self.pid(cwd=sub, staged=True), expected)
+
+    def test_a_non_lock_write_tree_failure_is_not_retried(self) -> None:
+        self.seed()
+        calls: List[tuple] = []
+
+        def fake(cwd: Path, *args: str) -> tuple:
+            calls.append(args)
+            return 128, "", "fatal: something else is wrong with the index"
+
+        with mock.patch.object(patchid, "_git_real", fake):
+            result = patchid._write_tree(self.repo)
+        self.assertEqual(result, (128, "", "fatal: something else is wrong with the index"))
+        self.assertEqual(calls, [("write-tree",)])  # no rev-parse, no second write-tree
+        with mock.patch.object(patchid, "_git_real", fake):
+            with self.assertRaises(patchid.PatchIdError):
+                patchid.compute(self.repo, staged=True)
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "needs POSIX permissions, not root")
+    def test_a_failed_retry_returns_the_original_error(self) -> None:
+        self.seed()
+        self.write("src/a.txt", _lines(41))
+        self.git("add", "-A")
+        self._lock_git_dir()
+        # The copy cannot be made: git's own lock failure comes back, nothing guessed.
+        with mock.patch.object(patchid.shutil, "copyfile", side_effect=OSError("denied")):
+            rc, out, err = patchid._write_tree(self.repo)
+            self.assertEqual(rc, 128)
+            self.assertEqual(out, "")
+            self.assertIn("index.lock", err)
+            with self.assertRaises(patchid.PatchIdError):
+                patchid.compute(self.repo, staged=True)
+        # The retried write-tree fails but prints something tree-like: never taken as the tree.
+        real_run = patchid._run
+
+        def failing_retry(args, cwd, env, stdin=b""):  # type: ignore[no-untyped-def]
+            if env.get("GIT_INDEX_FILE", "").endswith("index") and list(args) == ["git", "write-tree"]:
+                return subprocess.CompletedProcess(list(args), 1, b"0" * 40 + b"\n", b"boom")
+            return real_run(args, cwd, env, stdin)
+
+        with mock.patch.object(patchid, "_run", failing_retry):
+            self.assertEqual(patchid._write_tree(self.repo), (rc, out, err))
+            with self.assertRaises(patchid.PatchIdError):
+                patchid.compute(self.repo, staged=True)
 
     def test_unmerged_index_is_still_an_error(self) -> None:
         self.seed()

@@ -144,8 +144,9 @@ def _write_tree(cwd: Path) -> Tuple[int, str, str]:
     A verifier inside the Codex ``workspace-write`` sandbox cannot create ``index.lock`` in the
     disposable worktree's git directory, so the plain call fails and ``vs patch-id --staged``
     (the command the brief tells it to run) would never bind. The retry reads the same index
-    from a temporary copy and writes the same tree; the objects it needs already exist. Any
-    failure of the retry returns the original error, so nothing here can bind a wrong tree.
+    from a temporary copy and writes the same tree. It may need to write new tree objects; if the
+    object store is not writable either, the retry fails. Any failure of the retry returns the
+    original error, so nothing here can bind a wrong tree.
     """
     rc, out, err = _git_real(cwd, "write-tree")
     if rc == 0 and out:
@@ -153,14 +154,12 @@ def _write_tree(cwd: Path) -> Tuple[int, str, str]:
     if "index.lock" not in err:  # only the lock failure is retried; unmerged paths etc. stay errors
         return rc, out, err
     try:
-        env_index = os.environ.get("GIT_INDEX_FILE")
-        if env_index:
-            src = Path(env_index) if os.path.isabs(env_index) else Path(cwd) / env_index
-        else:
-            rc2, rel, _ = _git_real(cwd, "rev-parse", "--git-path", "index")
-            if rc2 != 0 or not rel:
-                return rc, out, err
-            src = Path(rel) if os.path.isabs(rel) else Path(cwd) / rel
+        # `--git-path index` already honours GIT_INDEX_FILE; its relative output is relative to
+        # the cwd of this call, so resolve it against exactly that cwd.
+        rc2, rel, _ = _git_real(cwd, "rev-parse", "--git-path", "index")
+        if rc2 != 0 or not rel:
+            return rc, out, err
+        src = Path(rel) if os.path.isabs(rel) else Path(cwd) / rel
         tmpdir = tempfile.mkdtemp(prefix="vs-index-")
         try:
             copy = Path(tmpdir) / "index"
