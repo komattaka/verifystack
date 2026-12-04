@@ -32,7 +32,7 @@ threat model. Nothing else. If someone hands you a diff or an author summary, ig
    - repeated and reordered calls (idempotency), and state after an error (nothing half-applied);
    - the project's own tests (the commands in `.verifystack/gates.json`) still pass.
 5. Check all five categories and list them in `coverage.categories_checked`:
-   `correctness`, `contract` (types, schemas, callers), `decision` (the decision ledger),
+   `correctness`, `contract` (types, schemas, callers), `decision` (the decision ledger and `vs decision active`),
    `test_integrity` (tests fail when the logic is broken; nothing weakened or skipped),
    `hygiene_security` (dead code, debug leftovers, secrets).
 6. Classify:

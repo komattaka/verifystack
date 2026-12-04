@@ -115,6 +115,30 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ci = sub.add_parser("ci", help="CI: vs gate --full, plus vs verdict check when verdict.storage is committed")
     p_ci.add_argument("--base", default=None, help="base ref (default resolution in design §3.2)")
 
+    p_dec = sub.add_parser("decision", help="human decisions as data: add (human at a terminal only)|list|show|active|check")
+    dsub = p_dec.add_subparsers(dest="decision_command", metavar="<add|list|show|active|check>", parser_class=_Parser)
+    dsub.required = True
+    p_add = dsub.add_parser("add", help="record a decision; a human at a terminal types the shown id (agents draft with --from)")
+    p_add.add_argument("--from", dest="source_file", default=None, metavar="FILE",
+                       help="agent-drafted JSON: statement, scope, [check], source {kind, ref, utterance}, [supersedes], [expires_at]")
+    p_add.add_argument("--statement", default=None)
+    p_add.add_argument("--scope", action="append", default=[], metavar="GLOB", help="path glob (repeatable)")
+    p_add.add_argument("--supersedes", action="append", default=[], metavar="ID")
+    p_add.add_argument("--expires-at", dest="expires_at", default=None, metavar="UTC", help="YYYY-MM-DDTHH:MM:SSZ")
+    p_add.add_argument("--source-kind", dest="source_kind", default=None, choices=("human-chat", "human-cli", "doc"))
+    p_add.add_argument("--source-ref", dest="source_ref", default=None, metavar="REF")
+    p_add.add_argument("--utterance", default=None, help="the human's quoted words (only their sha256 is stored)")
+    p_add.add_argument("--check", nargs=argparse.REMAINDER, default=[], metavar="ARGV",
+                       help="a gates.json-style command that gates the decision (argv, must be last)")
+    p_dlist = dsub.add_parser("list", help="every record with its status (active, expired, superseded)")
+    p_dlist.add_argument("--json", action="store_true")
+    p_dshow = dsub.add_parser("show", help="print one record by id")
+    p_dshow.add_argument("id")
+    p_dshow.add_argument("--json", action="store_true")
+    p_dactive = dsub.add_parser("active", help="the generated view of non-expired, non-superseded decisions")
+    p_dactive.add_argument("--json", action="store_true")
+    dsub.add_parser("check", help="verify the store is append-only-consistent (exit 2 INCONCLUSIVE with the line)")
+
     p_rc = sub.add_parser("revert-check", help="new tests must fail on the base code (substitute for mutation testing, not mutation testing)")
     p_rc.add_argument("--base", default=None, help="base ref (default resolution in design §3.2)")
     p_rc.add_argument("--tests", action="append", default=[], metavar="PATH", help="changed test file (repeatable; default: detected by name)")
@@ -175,6 +199,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         from verifystack import review
 
         return review.prepare(Path.cwd(), staged=args.staged, base=args.base, threat_model=args.threat_model)
+    if args.command == "decision":
+        from verifystack import decisions
+
+        return decisions.run(Path.cwd(), args)
     if args.command == "revert-check":
         from verifystack import revertcheck
 

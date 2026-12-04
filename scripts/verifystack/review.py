@@ -71,6 +71,8 @@ def render_brief(
         f"- echo the patch-id you compute: `{vs_cmd} patch-id {scope}`",
         f"- evidence paths (citable besides the diff): {', '.join(evidence)}",
         f"- required verifier tier: {tier}" + (f" ({'; '.join(tier_reasons)})" if tier_reasons else ""),
+        f"- active human decisions (judge the `decision` category against them): `{vs_cmd} decision active`;"
+        f" one record: `{vs_cmd} decision show <id>`",
         "- Windows: use `py -3` instead of `python3`.",
     ]
     if tm_text is not None:

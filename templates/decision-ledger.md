@@ -2,6 +2,8 @@
 
 > **Append-Only Governance Rule**: Entries here carry top precedence over playbooks, principles, and agent prompts. Never delete or silently reverse an entry; append a superseding entry (`D-XXX`) with rationale and human approval.
 
+> **Relation to `.verifystack/decisions.jsonl` (D16)**: this file stays the human-readable legacy and notes ledger. The machine-readable store (`vs decision add|active|check`) is additive and takes the same precedence; neither overrides the other. Prefer the store for constraints that a gate or the verifier can check (path scope, optional `check` command); keep rationale and history here.
+
 ## Format
 Each entry records:
 - **ID & Title**: `### D-001: <Short Title>`

@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 
-from . import patchid
+from . import decisions, patchid
 
 try:  # POSIX
     import fcntl  # type: ignore[import]
@@ -330,6 +330,35 @@ def check_diff_secrets(repo_root: Path, base_ref: Optional[str] = None) -> Check
     return CheckResult("no_secrets", True, "Zero secret patterns in added diff lines")
 
 
+def check_decisions(repo_root: Path, changed: Sequence[str], static_only: bool = False) -> List[CheckResult]:
+    """D16: the decision store must be append-only-consistent; each active decision's ``check``
+    whose scope matches a changed path runs and must pass. No store file means no decisions."""
+    try:
+        store = decisions.load_store(repo_root)
+    except decisions.StoreError as exc:
+        return [CheckResult("decision_store", False, f"INCONCLUSIVE {decisions.STORE_RELPATH.as_posix()} {exc} (never auto-repaired)")]
+    except decisions.DecisionError as exc:
+        return [CheckResult("decision_store", False, str(exc))]
+    if not store.exists:
+        return []
+    now = decisions.utc_now()
+    due = [] if static_only else decisions.scoped_checks(store.records, changed, now)
+    results = [
+        CheckResult(
+            "decision_store",
+            True,
+            f"{len(store.records)} record(s), {len(decisions.active_records(store.records, now))} active, "
+            f"chain intact; {len(due)} scoped check(s) run",
+        )
+    ]
+    for rec, paths in due:
+        res = run_entry(repo_root, f"decision_check_{rec['id']}", Entry(list(rec["check"])), paths)
+        if not res.passed:
+            res.detail += f" (human decision {rec['id']}: {rec['statement']})"
+        results.append(res)
+    return results
+
+
 # --------------------------------------------------------------------------- configuration
 
 
@@ -590,6 +619,7 @@ def evaluate_full_checks(
         check_test_integrity(repo_root, base_ref=base_ref),
         check_diff_secrets(repo_root, base_ref=base_ref),
     ]
+    checks.extend(check_decisions(repo_root, changed, static_only))
     if static_only:
         return checks
     data, err = load_config(repo_root)

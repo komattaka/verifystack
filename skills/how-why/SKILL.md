@@ -13,6 +13,7 @@ description: Decision-Ledger-first codebase archaeology skill that traces how co
 ## Procedure
 1. **Check Institutional Memory First ("WHY")**:
    - Read `docs/decisions/decision-ledger.md` and search for keywords/module names *before* labeling existing behavior a bug or tech debt.
+   - Run `vs decision active` (the generated list of live human decisions; same precedence as the ledger) and fetch a record with `vs decision show <id>` only when you need its evidence. Never read `.verifystack/decisions.jsonl` directly, and never edit it: only a human adds a decision (`vs decision add`).
    - Check relevant implementation plans (`docs/implementation_plans/`) and architecture contracts.
    - Inspect `git log -S <symbol> -p` or `git log -n 10 -- <path>` to recover past constraints or regressions that prompted the current code.
 2. **Trace Execution Path ("HOW")**:
