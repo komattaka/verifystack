@@ -7,6 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 Current version: **v0.5.0 "fusion"** (design: [docs/design/v0.5-fusion.md](docs/design/v0.5-fusion.md)).
+One-page design overview: [English](docs/design-overview.md) / [日本語](docs/design-overview.ja.md).
 
 ---
 
