@@ -138,6 +138,46 @@ def _git_real(cwd: Path, *args: str) -> Tuple[int, str, str]:
     )
 
 
+def _write_tree(cwd: Path) -> Tuple[int, str, str]:
+    """``git write-tree``, retried on a copy of the index when the index cannot be locked.
+
+    A verifier inside the Codex ``workspace-write`` sandbox cannot create ``index.lock`` in the
+    disposable worktree's git directory, so the plain call fails and ``vs patch-id --staged``
+    (the command the brief tells it to run) would never bind. The retry reads the same index
+    from a temporary copy and writes the same tree; the objects it needs already exist. Any
+    failure of the retry returns the original error, so nothing here can bind a wrong tree.
+    """
+    rc, out, err = _git_real(cwd, "write-tree")
+    if rc == 0 and out:
+        return rc, out, err
+    if "index.lock" not in err:  # only the lock failure is retried; unmerged paths etc. stay errors
+        return rc, out, err
+    try:
+        env_index = os.environ.get("GIT_INDEX_FILE")
+        if env_index:
+            src = Path(env_index) if os.path.isabs(env_index) else Path(cwd) / env_index
+        else:
+            rc2, rel, _ = _git_real(cwd, "rev-parse", "--git-path", "index")
+            if rc2 != 0 or not rel:
+                return rc, out, err
+            src = Path(rel) if os.path.isabs(rel) else Path(cwd) / rel
+        tmpdir = tempfile.mkdtemp(prefix="vs-index-")
+        try:
+            copy = Path(tmpdir) / "index"
+            shutil.copyfile(str(src), str(copy))
+            env = _real_env()
+            env["GIT_INDEX_FILE"] = str(copy)
+            proc = _run(["git", "write-tree"], cwd, env)
+            tree = proc.stdout.decode("utf-8", "replace").strip()
+            if proc.returncode == 0 and tree:
+                return 0, tree, ""
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+    except (OSError, PatchIdError):
+        pass
+    return rc, out, err
+
+
 def _check_ref_text(ref: str, source: str) -> None:
     if not ref or ref.startswith("-") or any(c in ref for c in "\0\r\n"):
         raise PatchIdError(f"invalid base ref from {source}: {ref!r}")
@@ -331,7 +371,7 @@ def resolve_binding(
         if base is not None:
             raise PatchIdError("--staged and --base are mutually exclusive")
         repo_toplevel(cwd)
-        rc, index_tree, err = _git_real(cwd, "write-tree")
+        rc, index_tree, err = _write_tree(cwd)
         if rc != 0 or not index_tree:
             raise PatchIdError(f"cannot read the index as a tree: {err}", "resolve unmerged paths first")
         head_sha = _rev(cwd, "HEAD^{commit}")

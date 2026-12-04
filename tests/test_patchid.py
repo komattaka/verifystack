@@ -132,6 +132,37 @@ class StagedAndCommitTests(GitRepoCase):
         self.assertEqual(self.pid(staged=True), staged)
 
 
+class ReadOnlyGitDirTests(GitRepoCase):
+    """A verifier in the Codex workspace-write sandbox cannot create index.lock (recorded, codex 0.167.0)."""
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "needs POSIX permissions, not root")
+    def test_staged_binding_survives_an_unlockable_git_dir(self) -> None:
+        self.seed()
+        self.write("src/a.txt", _lines(41))
+        self.git("add", "-A")
+        expected = self.pid(staged=True)
+        gitdir = self.repo / ".git"
+        gitdir.chmod(0o555)  # no new files in the git dir: `git write-tree` cannot take index.lock
+        self.addCleanup(gitdir.chmod, 0o755)
+        proc = subprocess.run(["git", "write-tree"], cwd=str(self.repo), env=self.env, capture_output=True)
+        self.assertNotEqual(proc.returncode, 0, "the fixture must reproduce the lock failure")
+        self.assertIn(b"index.lock", proc.stderr)
+        self.assertEqual(self.pid(staged=True), expected)
+
+    def test_unmerged_index_is_still_an_error(self) -> None:
+        self.seed()
+        self.git("checkout", "-q", "-b", "other")
+        self.write("src/a.txt", b"other\n")
+        self.commit("other")
+        self.git("checkout", "-q", "main")
+        self.write("src/a.txt", b"main\n")
+        self.commit("main")
+        proc = subprocess.run(["git", "merge", "other"], cwd=str(self.repo), env=self.env, capture_output=True)
+        self.assertNotEqual(proc.returncode, 0)
+        with self.assertRaises(patchid.PatchIdError):
+            patchid.compute(self.repo, staged=True)
+
+
 class RebaseAndChangeTests(GitRepoCase):
     def _feature_edit(self) -> None:
         self.git("checkout", "-q", "-b", "feature")

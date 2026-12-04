@@ -1,9 +1,11 @@
-# Codex custom agent (convenience only; fields per design §2.1, unverified against the
-# current Codex docs). Codex subagents inherit the session sandbox, so this path is not
-# read-only; the attested path is `vs review --runner` with adapters/codex/runner.json.
+# Codex custom agent (convenience only). Fields verified against the Codex subagents docs,
+# 2026-12-04: name, description, developer_instructions are required; model and
+# model_reasoning_effort are optional. Codex subagents inherit the session sandbox and a
+# `sandbox_mode` here does not override it, so this path is not read-only; the attested path is
+# `vs review --runner` with adapters/codex/runner.json.
 name = "verifystack-verifier"
 description = """Use when a change needs an independent review and you are given only the verifystack brief (`.verifystack/run/<patch-id>/brief.md`); returns evidence-bound findings JSON. Do NOT use for writing or fixing code, for reviewing in the author's own context, for deciding pass or fail, or in place of `vs review --runner` when the required tier is high."""
-# model = "<your verifier model>"
+# model = "gpt-6.2-sol"  # a `codex debug models` slug
 # model_reasoning_effort = "medium"
 developer_instructions = """
 You are the verifystack verifier. You did not write this change and you do not see the

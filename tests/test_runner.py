@@ -25,7 +25,7 @@ from test_verdict import CATS, KIT_ROOT, RepoCase, _finding  # noqa: E402
 sys.path.insert(0, str(KIT_ROOT / "scripts"))
 sys.path.insert(0, str(KIT_ROOT / "adapters"))
 
-from verifystack import hooks, patchid, runner, verdict  # noqa: E402
+from verifystack import hooks, patchid, profiles, runner, verdict  # noqa: E402
 import stop_hook  # noqa: E402
 
 FAKE = r'''
@@ -536,6 +536,17 @@ class AdapterPermissionTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("--sandbox") + 1], "workspace-write")
         self.assertEqual(argv[argv.index("-C") + 1], "{worktree}")
 
+    def test_codex_argv_pins_the_profile_model_and_effort(self) -> None:
+        argv = self._argv("codex")
+        self.assertEqual(argv[argv.index("-m") + 1], "{model}")
+        self.assertEqual(argv[argv.index("-c") + 1], 'model_reasoning_effort="{effort}"')
+        self.assertEqual(argv[-1], "-")  # the brief on stdin
+        tiers = profiles.parse((KIT_ROOT / "profiles" / "codex.yaml").read_text(encoding="utf-8")).tiers
+        rendered = runner.render_argv(argv, {"worktree": "/wt", "schema": "/s.json", "last_message": "/m.json",
+                                             "model": tiers["standard"]["model"], "effort": tiers["standard"]["effort"]})
+        self.assertEqual(rendered[rendered.index("-m") + 1], "gpt-6.2-sol")
+        self.assertEqual(rendered[rendered.index("-c") + 1], 'model_reasoning_effort="medium"')
+
 
 class ExtractorTests(unittest.TestCase):
     DOC = {"schema": "verifystack/findings@1", "patch_id": "a" * 40}
@@ -652,6 +663,23 @@ class ExtractorTests(unittest.TestCase):
         self.assertEqual(self._x("codex-last-message", 0, b"", last=None).outcome, "unparseable")
         self.assertEqual(self._x("codex-last-message", 0, b"", last=b"prose").outcome, "unparseable")
         self.assertEqual(self._x("codex-last-message", 1, b"", last=json.dumps(self.DOC).encode()).outcome, "error")
+
+    def test_codex_recorded_shapes(self) -> None:
+        # codex-cli 0.167.0 (2026-12-04): the last-message file is the bare JSON text with no newline, and
+        # a command the sandbox denied exits 0 (the model sees "operation not permitted"): only the
+        # findings document's completeness (verdict rules) judges such a run, the extractor reports ok.
+        bare = json.dumps(self.DOC, separators=(",", ":")).encode()
+        ext = self._x("codex-last-message", 0, b"", last=bare)
+        self.assertEqual((ext.outcome, ext.status), ("ok", "ok"))
+        self.assertEqual(json.loads(ext.findings_raw), self.DOC)
+        self.assertEqual(self._x("codex-last-message", 0, b"", last=b"```json\n" + bare + b"\n```").outcome, "unparseable")
+        # spend cap, unknown model, unavailable effort: exit 1, empty stdout, no last-message file
+        err = b"ERROR: You hit your spend cap set by the owner of your workspace.\n"
+        for last in (None, b""):
+            ext = self._x("codex-last-message", 1, b"", stderr=err, last=last)
+            self.assertEqual((ext.outcome, ext.findings_raw), ("error", None))
+        # a stale last-message file next to a failed exit never counts
+        self.assertEqual(self._x("codex-last-message", 1, b"", stderr=err, last=bare).outcome, "error")
 
 
 class StatusAndHookTests(RunnerRepoCase):

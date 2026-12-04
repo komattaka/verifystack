@@ -4,6 +4,8 @@
     "codex", "exec",
     "--sandbox", "workspace-write",
     "--ephemeral",
+    "-m", "{model}",
+    "-c", "model_reasoning_effort=\"{effort}\"",
     "--output-schema", "{schema}",
     "--output-last-message", "{last_message}",
     "-C", "{worktree}",

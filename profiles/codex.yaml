@@ -1,14 +1,16 @@
 # Codex Harness Profile
 # Maps the abstract roles to Codex session and review workflows. Codex runs as a single agent by
-# default; this profile adds no delegation instruction. Model names are `default` (the tool's
-# configured model): pin one per tier here if you want to.
+# default; this profile adds no delegation instruction. Model names are `codex debug models` slugs
+# (codex 0.167.0, 2026-12-04); the headless runner passes them to `codex exec -m` and the effort to
+# `-c model_reasoning_effort=`. An unknown slug or an effort the model does not offer exits 1
+# (INCONCLUSIVE), so set the ones your account lists.
 harness: codex
 orchestration: native
 
 tiers:  # ordered low -> high; names fixed by the kit
-  light: {model: default, effort: low}
-  standard: {model: default, effort: medium}
-  high: {model: default, effort: high}
+  light: {model: gpt-6-luna, effort: low}
+  standard: {model: gpt-6.2-sol, effort: medium}
+  high: {model: gpt-6.2-astra, effort: high}
 
 roles:
   reasoning:

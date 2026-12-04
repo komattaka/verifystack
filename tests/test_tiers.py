@@ -368,7 +368,7 @@ class NativeOrchestrationTests(unittest.TestCase):
         mutants = {
             "profile with a notes block": ("profiles/generic.yaml", lambda t: t.replace("orchestration: native\n", "notes: >\n  x\n")),
             "fast_scan role": ("profiles/claude-code.yaml", lambda t: t.replace("  researcher:", "  fast_scan:")),
-            "missing tier": ("profiles/codex.yaml", lambda t: t.replace("  high: {model: default, effort: high}\n", "")),
+            "missing tier": ("profiles/codex.yaml", lambda t: t.replace("  high: {model: gpt-6.2-astra, effort: high}\n", "")),
             "non-native orchestration": ("profiles/grok-build.yaml", lambda t: t.replace("orchestration: native", "orchestration: kit")),
             "blanket delegation in codex": ("profiles/codex.yaml", lambda t: t + "# You must delegate every task to subagents.\n"),
             "blanket delegation in AGENTS": ("AGENTS.md", lambda t: t + "\nAlways delegate all work to subagents.\n"),
