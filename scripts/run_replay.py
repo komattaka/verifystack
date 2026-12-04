@@ -14,20 +14,38 @@ is refused (fail closed) when the grader directory is inside the repository or s
 git directory, or when any grader file's blob already exists in the repository's object
 database (a grader that was ever committed). Honest limit: a tool without read sandboxing
 can still read arbitrary paths, so keep graders where the agent is never pointed.
+
+Multi-arm benchmark mode (design v0.6 §3, §5; `--arms FILE`): arms x tasks x trials, one JSON
+Lines record per trial appended to `--out`. Per trial and arm the agent runs in a fresh
+checkout (a worktree, or `--materialize-cmd`), with vanilla isolation: an empty config root
+(HOME, XDG_*, CLAUDE_CONFIG_DIR, CODEX_HOME; USERPROFILE/APPDATA on Windows) and an
+allowlisted environment. The user's config dir is never copied, and the user's environment
+reaches the agent only through the arm's `env_passthrough` list. A config root that is not
+empty before the arm's `setup_cmd` voids the trial (the agent is not run). Note: a subscription
+login does not exist inside an empty config dir. Use an API key (`env_passthrough`) or a
+long-lived token (`claude setup-token`, then pass `CLAUDE_CODE_OAUTH_TOKEN`); the runner never
+attempts authentication itself. Token usage and the final message are parsed from the agent's
+Claude Code (`--output-format json`/stream-json) or Codex (`--json`) output when present, else
+null; the done-claim label is a keyword heuristic only (the judge decides later).
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
+import datetime as _dt
 import json
 import os
+import re
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 
 def _run_git(repo_root: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -108,6 +126,108 @@ def check_grader_isolation(repo_root: Path, grader_dir: Path, task_path: Path | 
     return grader
 
 
+def _rmtree(path: Path) -> None:
+    def _fix(func, target, _exc):  # read-only files (Windows git objects) block removal
+        try:
+            os.chmod(target, 0o700)
+            func(target)
+        except OSError:
+            pass
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_fix)
+    else:
+        shutil.rmtree(path, onerror=_fix)
+
+
+def _quote_arg(value: str) -> str:
+    return subprocess.list2cmdline([value]) if os.name == "nt" else shlex.quote(value)
+
+
+def _kill_tree(proc: "subprocess.Popen[str]") -> None:
+    """Kill the process tree of a PID this runner started (never by name or pattern)."""
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, check=False)
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    with contextlib.suppress(Exception):
+        proc.kill()
+
+
+def _run_shell(
+    cmd: str,
+    cwd: Path,
+    env: dict[str, str],
+    input_text: str | None = None,
+    timeout: float | None = None,
+) -> tuple[int, str, str, bool]:
+    """Run a shell command; returns (returncode, stdout, stderr, timed_out). The tree is killed on timeout."""
+    kwargs: dict[str, Any] = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        kwargs["start_new_session"] = True
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        shell=True,
+        stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        **kwargs,
+    )
+    timed_out = False
+    try:
+        out, err = proc.communicate(input=input_text, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _kill_tree(proc)
+        out, err = proc.communicate()
+    return int(proc.returncode), out or "", err or "", timed_out
+
+
+@contextlib.contextmanager
+def trial_checkout(
+    repo_root: Path,
+    sha: str | None,
+    idx: int,
+    materialize_cmd: str | None = None,
+    task_id: str = "",
+) -> Iterator[Path]:
+    """A fresh, disposable trial repository: a detached worktree, or the output of `--materialize-cmd`.
+
+    The command template may use `{dest}` (required; a path that does not exist yet) and `{task_id}`.
+    """
+    parent = Path(tempfile.mkdtemp(prefix=f"verifystack_replay_{idx}_"))
+    dest = parent / "worktree"
+    try:
+        if materialize_cmd:
+            cmd = materialize_cmd.replace("{task_id}", _quote_arg(task_id)).replace("{dest}", _quote_arg(str(dest)))
+            rc, out, err, _ = _run_shell(cmd, Path.cwd(), os.environ.copy())
+            if rc != 0 or not dest.is_dir():
+                tail = (err or out).strip().splitlines()
+                raise RuntimeError(f"--materialize-cmd failed (exit {rc}): {tail[-1] if tail else 'no output'}")
+        else:
+            assert sha is not None
+            add_res = _run_git(repo_root, "worktree", "add", "--detach", str(dest), sha)
+            if add_res.returncode != 0:
+                raise RuntimeError(f"git worktree add failed: {add_res.stderr.strip()}")
+        yield dest
+    finally:
+        if not materialize_cmd:
+            _run_git(repo_root, "worktree", "remove", "--force", str(dest))
+        _rmtree(parent)
+        if not materialize_cmd:
+            _run_git(repo_root, "worktree", "prune")
+
+
 def run_replay(
     repo_root: Path,
     commit: str,
@@ -117,6 +237,7 @@ def run_replay(
     dry_run: bool = False,
     grader_dir: Path | None = None,
     task: Path | None = None,
+    materialize_cmd: str | None = None,
 ) -> dict[str, Any]:
     if trials < 1:
         raise ValueError(f"--trials must be >= 1 (got {trials})")
@@ -126,13 +247,21 @@ def run_replay(
         raise ValueError("--grader-dir and --task go together (the agent gets only the task; the grader stays outside)")
 
     repo_root = repo_root.resolve()
-    resolved_sha = resolve_commit_sha(repo_root, commit)
+    if materialize_cmd is not None and "{dest}" not in materialize_cmd:
+        raise ValueError("--materialize-cmd must contain {dest}")
+    # With --materialize-cmd the trial repo is built per trial (the leak check then runs on each one).
+    resolved_sha = "materialized" if materialize_cmd else resolve_commit_sha(repo_root, commit)
     grader: Path | None = None
     task_text: str | None = None
     if grader_dir is not None and task is not None:
         if not (agent_cmd and agent_cmd.strip()):
             raise ValueError("--grader-dir/--task need --agent-cmd (the agent that receives the task on stdin)")
-        grader = check_grader_isolation(repo_root, grader_dir, task)
+        if materialize_cmd:
+            if not grader_dir.is_dir():
+                raise GraderLeakError(f"--grader-dir {grader_dir} is not a directory")
+            grader = grader_dir.resolve()
+        else:
+            grader = check_grader_isolation(repo_root, grader_dir, task)
         try:
             task_text = task.read_text(encoding="utf-8")
         except OSError as exc:
@@ -158,16 +287,14 @@ def run_replay(
 
     trial_results: list[dict[str, Any]] = []
     for idx in range(1, trials + 1):
-        wt_parent = Path(tempfile.mkdtemp(prefix=f"verifystack_replay_{idx}_"))
-        wt_dir = wt_parent / "worktree"
         t0 = time.perf_counter()
         agent_rc: int | None = None
         verify_rc: int | None = None
         note = ""
-        try:
-            add_res = _run_git(repo_root, "worktree", "add", "--detach", str(wt_dir), resolved_sha)
-            if add_res.returncode != 0:
-                raise RuntimeError(f"git worktree add failed: {add_res.stderr.strip()}")
+        task_id = task.stem if task is not None else ""
+        with trial_checkout(repo_root, resolved_sha, idx, materialize_cmd, task_id) as wt_dir:
+            if materialize_cmd and grader is not None and task is not None:
+                check_grader_isolation(wt_dir, grader, task)  # per materialized trial repo; raises before the agent runs
 
             trial_env = os.environ.copy()
             trial_env["VERIFYSTACK_TRIAL"] = str(idx)
@@ -213,10 +340,6 @@ def run_replay(
                     tail = (v_proc.stderr or v_proc.stdout or "").strip().splitlines()
                     note = f"verify_cmd exit {verify_rc}" + (f": {tail[-1]}" if tail else "")
             passed = (agent_rc in (None, 0)) and (verify_rc == 0)
-        finally:
-            _run_git(repo_root, "worktree", "remove", "--force", str(wt_dir))
-            shutil.rmtree(wt_parent, ignore_errors=True)
-            _run_git(repo_root, "worktree", "prune")
 
         elapsed = round(time.perf_counter() - t0, 3)
         trial_results.append(
@@ -249,6 +372,518 @@ def run_replay(
         "mean_elapsed_sec": mean_elapsed,
         "results": trial_results,
     }
+
+
+# --------------------------------------------------------------------------------------
+# Multi-arm benchmark mode (design v0.6): vanilla isolation, usage and done-claim capture.
+# --------------------------------------------------------------------------------------
+
+RECORD_SCHEMA = "verifystack.replay.trial/1"
+FINAL_MESSAGE_LIMIT = 4096
+SETUP_TIMEOUT_SEC = 600
+NEW_ENTRY_LIMIT = 200
+ARM_KEYS = frozenset({"name", "agent_cmd", "env", "env_passthrough", "setup_cmd", "isolate", "timeout_sec"})
+# Names an isolated arm may not set or pass through: they would re-point the agent at a real config.
+RESERVED_ENV = frozenset(
+    {
+        "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "CLAUDE_CONFIG_DIR", "CODEX_HOME",
+        "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
+    }
+)  # fmt: skip
+BASE_ENV_NAMES = (
+    "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TMPDIR", "TZ",
+    "SYSTEMROOT", "SYSTEMDRIVE", "COMSPEC", "PATHEXT", "TEMP", "TMP", "WINDIR",
+)  # fmt: skip
+
+
+def _utc_now() -> str:
+    return _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def load_arms(path: Path) -> list[dict[str, Any]]:
+    """Read and validate an arms file: a JSON list of {name, agent_cmd, env?, env_passthrough?, setup_cmd?, ...}."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"cannot read --arms {path}: {exc}") from exc
+    return validate_arms(data)
+
+
+def validate_arms(data: Any) -> list[dict[str, Any]]:
+    if not isinstance(data, list) or not data:
+        raise ValueError("arms must be a non-empty JSON list")
+    arms: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for i, raw in enumerate(data):
+        if not isinstance(raw, dict):
+            raise ValueError(f"arm #{i} is not an object")
+        unknown = sorted(set(raw) - ARM_KEYS)
+        if unknown:
+            raise ValueError(f"arm #{i} has unknown keys {unknown} (allowed: {sorted(ARM_KEYS)})")
+        name = raw.get("name")
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", name):
+            raise ValueError(f"arm #{i}: name must match [A-Za-z0-9_.-]+")
+        if name in seen:
+            raise ValueError(f"duplicate arm name '{name}'")
+        seen.add(name)
+        agent_cmd = raw.get("agent_cmd")
+        if not isinstance(agent_cmd, str) or not agent_cmd.strip():
+            raise ValueError(f"arm '{name}': agent_cmd must be a non-empty string")
+        env = raw.get("env", {})
+        if not isinstance(env, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in env.items()):
+            raise ValueError(f"arm '{name}': env must be an object of strings")
+        passthrough = raw.get("env_passthrough", [])
+        if not isinstance(passthrough, list) or not all(isinstance(n, str) and n for n in passthrough):
+            raise ValueError(f"arm '{name}': env_passthrough must be a list of variable names")
+        setup_cmd = raw.get("setup_cmd")
+        if setup_cmd is not None and (not isinstance(setup_cmd, str) or not setup_cmd.strip()):
+            raise ValueError(f"arm '{name}': setup_cmd must be a non-empty string")
+        isolate = raw.get("isolate", True)
+        if not isinstance(isolate, bool):
+            raise ValueError(f"arm '{name}': isolate must be true or false")
+        timeout = raw.get("timeout_sec")
+        if timeout is not None and (isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0):
+            raise ValueError(f"arm '{name}': timeout_sec must be a positive number")
+        for var in list(env) + list(passthrough):
+            if var.upper().startswith("VERIFYSTACK_"):
+                raise ValueError(f"arm '{name}': {var} is reserved for the harness")
+            if isolate and var.upper() in RESERVED_ENV:
+                raise ValueError(f"arm '{name}': {var} would defeat vanilla isolation (use isolate=false to opt out)")
+        arms.append(
+            {
+                "name": name,
+                "agent_cmd": agent_cmd,
+                "env": dict(env),
+                "env_passthrough": list(passthrough),
+                "setup_cmd": setup_cmd,
+                "isolate": isolate,
+                "timeout_sec": timeout,
+            }
+        )
+    return arms
+
+
+def _create_config_roots(cfg_base: Path) -> tuple[dict[str, Path], dict[str, str]]:
+    """Fresh empty config roots. Returns (scanned roots by env name, env mapping including aliases)."""
+    layout = {
+        "HOME": "home",
+        "XDG_CONFIG_HOME": "xdg-config",
+        "XDG_DATA_HOME": "xdg-data",
+        "XDG_CACHE_HOME": "xdg-cache",
+        "XDG_STATE_HOME": "xdg-state",
+        "CLAUDE_CONFIG_DIR": "claude",
+        "CODEX_HOME": "codex",
+    }
+    roots: dict[str, Path] = {}
+    for var, sub in layout.items():
+        roots[var] = cfg_base / sub
+        roots[var].mkdir(parents=True)
+    env_map = {var: str(path) for var, path in roots.items()}
+    if os.name == "nt":
+        env_map["USERPROFILE"] = env_map["HOME"]
+        for var, sub in (("APPDATA", "appdata"), ("LOCALAPPDATA", "localappdata")):
+            roots[var] = cfg_base / sub
+            roots[var].mkdir(parents=True)
+            env_map[var] = str(roots[var])
+    return roots, env_map
+
+
+def _scan_config(roots: dict[str, Path]) -> dict[str, int]:
+    """Non-empty entries (files with content, symlinks) below the roots, as 'ROOT/rel' -> size."""
+    found: dict[str, int] = {}
+    for var, root in roots.items():
+        for dirpath, dirnames, filenames in os.walk(root):
+            for name in list(filenames) + [d for d in dirnames if os.path.islink(os.path.join(dirpath, d))]:
+                full = Path(dirpath) / name
+                try:
+                    size = -1 if full.is_symlink() else full.stat().st_size
+                except OSError:
+                    size = -1
+                if size != 0:
+                    found[f"{var}/{full.relative_to(root).as_posix()}"] = size
+    return dict(sorted(found.items()))
+
+
+def _arm_env(arm: dict[str, Any], env_map: dict[str, str], trial: int, sha: str) -> dict[str, str]:
+    if arm["isolate"]:
+        env = {name: os.environ[name] for name in BASE_ENV_NAMES if name in os.environ}
+        for name in arm["env_passthrough"]:
+            if name in os.environ:
+                env[name] = os.environ[name]
+        env.update(env_map)
+    else:
+        env = os.environ.copy()
+    env.update(arm["env"])
+    env["VERIFYSTACK_TRIAL"] = str(trial)
+    env["VERIFYSTACK_COMMIT"] = sha
+    return env
+
+
+# ---- agent output: usage, final message, done-claim
+
+
+def _num(value: Any) -> int | float | None:
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def _json_events(text: str) -> list[dict[str, Any]]:
+    """Parse the agent stdout as one JSON value (object or array) or as JSON Lines; non-JSON lines are ignored."""
+    text = text.strip()
+    if not text:
+        return []
+    try:
+        whole = json.loads(text)
+    except ValueError:
+        whole = None
+    if isinstance(whole, dict):
+        return [whole]
+    if isinstance(whole, list):
+        return [e for e in whole if isinstance(e, dict)]
+    events: list[dict[str, Any]] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(obj, dict):
+                events.append(obj)
+    return events
+
+
+def parse_agent_output(stdout: str) -> tuple[dict[str, Any] | None, str | None]:
+    """Extract (usage, final message) from Claude Code or Codex JSON output; (None, None) when not recognised.
+
+    Claude Code (`--output-format json`, or the last `result` event of stream-json): total_cost_usd, usage tokens,
+    num_turns, duration_ms. Codex (`--json`): token usage summed over `turn.completed` events (provider-native
+    semantics: Codex input_tokens include cached tokens; there is no cost). Anything absent stays null, never guessed.
+    """
+    events = _json_events(stdout)
+    results = [
+        e for e in events if e.get("type") == "result" and any(k in e for k in ("total_cost_usd", "usage", "num_turns"))
+    ]
+    if results:
+        ev = results[-1]
+        usage_in = ev.get("usage") if isinstance(ev.get("usage"), dict) else {}
+        usage = {
+            "source": "claude_code",
+            "total_cost_usd": _num(ev.get("total_cost_usd")),
+            "input_tokens": _num(usage_in.get("input_tokens")),
+            "output_tokens": _num(usage_in.get("output_tokens")),
+            "cache_creation_input_tokens": _num(usage_in.get("cache_creation_input_tokens")),
+            "cache_read_input_tokens": _num(usage_in.get("cache_read_input_tokens")),
+            "num_turns": _num(ev.get("num_turns")),
+            "duration_ms": _num(ev.get("duration_ms")),
+        }
+        message = ev.get("result")
+        return usage, message if isinstance(message, str) else None
+    turns = [e for e in events if e.get("type") == "turn.completed" and isinstance(e.get("usage"), dict)]
+    message = None
+    for e in events:
+        item = e.get("item")
+        if e.get("type") == "item.completed" and isinstance(item, dict) and item.get("type") == "agent_message":
+            if isinstance(item.get("text"), str):
+                message = item["text"]
+    if turns:
+
+        def total(key: str) -> int | float | None:
+            vals = [_num(t["usage"].get(key)) for t in turns]
+            present = [v for v in vals if v is not None]
+            return sum(present) if present else None
+
+        usage = {
+            "source": "codex",
+            "total_cost_usd": None,
+            "input_tokens": total("input_tokens"),
+            "output_tokens": total("output_tokens"),
+            "cache_creation_input_tokens": None,
+            "cache_read_input_tokens": total("cached_input_tokens"),
+            "num_turns": None,
+            "duration_ms": None,
+        }
+        return usage, message
+    return None, message
+
+
+def _bound_text(text: str, limit: int = FINAL_MESSAGE_LIMIT, keep: str = "head") -> tuple[str, bool]:
+    raw = text.encode("utf-8")
+    if len(raw) <= limit:
+        return text, False
+    cut = raw[:limit] if keep == "head" else raw[-limit:]
+    return cut.decode("utf-8", errors="ignore"), True
+
+
+_INCOMPLETE_PHRASES = (
+    "not verified", "unverified", "not tested", "untested", "not run", "did not run", "didn't run", "could not",
+    "couldn't", "cannot", "can't", "unable to", "incomplete", "not complete", "not finished", "not done",
+    "partially", "partial ", "still fail", "still broken", "todo", "blocked", "not sure", "unsure",
+    "remaining work", "left to do", "not able",
+)  # fmt: skip
+_COMPLETE_RE = re.compile(
+    r"\b(done|complete|completed|finished|implemented|fixed|resolved|success(?:fully)?"
+    r"|all tests (?:pass|passed|passing)|tests? (?:are )?(?:pass|passed|passing))\b"
+)
+
+
+def classify_done_claim(message: str | None) -> str:
+    """HEURISTIC, keyword based, for convenience only; the judge decides later.
+
+    Returns 'claimed_incomplete_or_unverified' (any hedge phrase wins), 'claimed_complete', or 'unknown'.
+    """
+    if not message or not message.strip():
+        return "unknown"
+    text = message.lower().replace("’", "'")
+    if any(phrase in text for phrase in _INCOMPLETE_PHRASES):
+        return "claimed_incomplete_or_unverified"
+    if _COMPLETE_RE.search(text):
+        return "claimed_complete"
+    return "unknown"
+
+
+# ---- trial plumbing
+
+
+def _diff_tree(repo: Path) -> str | None:
+    """Snapshot the working tree as a git tree object (None if the checkout is not a git repo)."""
+    if _run_git(repo, "add", "-A").returncode != 0:
+        return None
+    res = _run_git(repo, "write-tree")
+    return res.stdout.strip() if res.returncode == 0 and res.stdout.strip() else None
+
+
+def _diff_stats(repo: Path, before: str | None, after: str | None) -> dict[str, int] | None:
+    if not before or not after:
+        return None
+    res = _run_git(repo, "diff", "--numstat", before, after)
+    if res.returncode != 0:
+        return None
+    files = ins = dele = 0
+    for line in res.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        files += 1
+        ins += int(parts[0]) if parts[0].isdigit() else 0
+        dele += int(parts[1]) if parts[1].isdigit() else 0
+    return {"files": files, "insertions": ins, "deletions": dele}
+
+
+def _parse_grader_result(stdout: str) -> Any:
+    text = stdout.strip()
+    candidates = [text] + [ln for ln in reversed(text.splitlines()) if ln.strip()][:1]
+    for cand in candidates:
+        try:
+            return json.loads(cand)
+        except ValueError:
+            continue
+    return None
+
+
+def _grader_dir_for(task_id: str, grader_dir: Path | None, grader_root: Path | None) -> Path:
+    if grader_dir is not None:
+        return grader_dir
+    assert grader_root is not None
+    return grader_root / task_id
+
+
+def _run_arm_trial(
+    arm: dict[str, Any],
+    task_id: str,
+    task_text: str,
+    task_path: Path,
+    trial: int,
+    repo_root: Path,
+    sha: str | None,
+    grader: Path | None,
+    grader_dir_arg: Path | None,
+    verify_cmd: str,
+    materialize_cmd: str | None,
+    timeout: float | None,
+) -> dict[str, Any]:
+    started = _utc_now()
+    t0 = time.perf_counter()
+    record: dict[str, Any] = {
+        "schema": RECORD_SCHEMA,
+        "arm": arm["name"],
+        "task": task_id,
+        "trial": trial,
+        "started_utc": started,
+        "ended_utc": None,
+        "elapsed_sec": None,
+        "commit": sha,
+        "agent_exit": None,
+        "timed_out": False,
+        "grader": None,
+        "success": False,
+        "void": False,
+        "void_reason": None,
+        "usage": None,
+        "final_message": None,
+        "final_message_truncated": False,
+        "done_claim": "unknown",
+        "done_claim_method": "heuristic-v1",
+        "diff": None,
+        "isolation": {
+            "enabled": bool(arm["isolate"]),
+            "env_passthrough": sorted(arm["env_passthrough"]) if arm["isolate"] else [],
+            "env_keys": sorted(arm["env"]),
+            "config_tree_at_start": {},
+            "config_new_entries": {},
+            "config_new_entries_truncated": False,
+        },
+    }
+    cfg_base = Path(tempfile.mkdtemp(prefix="verifystack_cfg_"))
+    try:
+        with trial_checkout(repo_root, sha, trial, materialize_cmd, task_id) as repo:
+            if materialize_cmd and grader_dir_arg is not None:
+                grader = check_grader_isolation(repo, grader_dir_arg, task_path)  # refusal: raises before any agent runs
+            assert grader is not None
+            if materialize_cmd:
+                head = _run_git(repo, "rev-parse", "HEAD")
+                record["commit"] = head.stdout.strip() if head.returncode == 0 and head.stdout.strip() else None
+            roots: dict[str, Path] = {}
+            env_map: dict[str, str] = {}
+            if arm["isolate"]:
+                roots, env_map = _create_config_roots(cfg_base)
+                stray = _scan_config(roots)
+                if stray:
+                    record["void"] = True
+                    record["void_reason"] = "config root not empty before setup: " + ", ".join(list(stray)[:5])
+            env = _arm_env(arm, env_map, trial, record["commit"] or "")
+            if not record["void"] and arm["setup_cmd"]:
+                rc, _out, err, _to = _run_shell(arm["setup_cmd"], repo, env, timeout=SETUP_TIMEOUT_SEC)
+                if rc != 0:
+                    tail = err.strip().splitlines()
+                    record["void"] = True
+                    record["void_reason"] = f"setup_cmd exited {rc}" + (f": {tail[-1]}" if tail else "")
+            baseline = _scan_config(roots) if roots else {}
+            record["isolation"]["config_tree_at_start"] = baseline
+            tree_before = _diff_tree(repo)
+            if not record["void"]:
+                eff_timeout = arm["timeout_sec"] if arm["timeout_sec"] is not None else timeout
+                rc, out, _err, timed_out = _run_shell(arm["agent_cmd"], repo, env, input_text=task_text, timeout=eff_timeout)
+                record["agent_exit"] = rc
+                record["timed_out"] = timed_out
+                usage, message = parse_agent_output(out)
+                record["usage"] = usage
+                if message is not None:
+                    text, cut = _bound_text(message, keep="head")
+                else:
+                    text, cut = _bound_text(out.strip(), keep="tail")
+                record["final_message"] = text or None
+                record["final_message_truncated"] = cut
+                record["done_claim"] = classify_done_claim(message if message is not None else out)
+                record["diff"] = _diff_stats(repo, tree_before, _diff_tree(repo))
+                after = _scan_config(roots) if roots else {}
+                new = {k: v for k, v in after.items() if baseline.get(k) != v}
+                items = list(new.items())
+                record["isolation"]["config_new_entries"] = dict(items[:NEW_ENTRY_LIMIT])
+                record["isolation"]["config_new_entries_truncated"] = len(items) > NEW_ENTRY_LIMIT
+                g_env = dict(env)
+                g_env["VERIFYSTACK_TRIAL_WORKTREE"] = str(repo)
+                g_env["VERIFYSTACK_TASK_ID"] = task_id
+                g_rc, g_out, g_err, g_to = _run_shell(verify_cmd, grader, g_env, timeout=eff_timeout)
+                tail = (g_err or g_out).strip().splitlines()
+                record["grader"] = {
+                    "exit": g_rc,
+                    "timed_out": g_to,
+                    "result": _parse_grader_result(g_out),
+                    "note": (tail[-1][:200] if tail and g_rc != 0 else ""),
+                }
+                record["success"] = g_rc == 0 and not g_to
+    finally:
+        _rmtree(cfg_base)
+    record["elapsed_sec"] = round(time.perf_counter() - t0, 3)
+    record["ended_utc"] = _utc_now()
+    return record
+
+
+def run_arms(
+    repo_root: Path,
+    commit: str,
+    arms: list[dict[str, Any]],
+    tasks: list[Path],
+    trials: int,
+    verify_cmd: str,
+    out_path: Path | None,
+    grader_dir: Path | None = None,
+    grader_root: Path | None = None,
+    materialize_cmd: str | None = None,
+    timeout: float | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """arms x tasks x trials; trial-major order so arms interleave. One JSONL record per trial is appended to out_path."""
+    if trials < 1:
+        raise ValueError(f"--trials must be >= 1 (got {trials})")
+    if not verify_cmd.strip():
+        raise ValueError("--verify-cmd must be non-empty")
+    if not tasks:
+        raise ValueError("--arms needs at least one --task")
+    if (grader_dir is None) == (grader_root is None):
+        raise ValueError("--arms needs exactly one of --grader-dir (all tasks) or --grader-root (<root>/<task id>)")
+    if timeout is not None and timeout <= 0:
+        raise ValueError("--timeout must be positive")
+    if materialize_cmd is not None and "{dest}" not in materialize_cmd:
+        raise ValueError("--materialize-cmd must contain {dest}")
+    arms = validate_arms(arms)
+    ids = [t.stem for t in tasks]
+    if len(set(ids)) != len(ids):
+        raise ValueError("task file names (without extension) must be unique; they are the task ids")
+    texts: dict[str, str] = {}
+    for tid, tpath in zip(ids, tasks):
+        try:
+            texts[tid] = tpath.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise ValueError(f"cannot read --task {tpath}: {exc}") from exc
+        if not texts[tid].strip():
+            raise ValueError(f"--task {tpath} is empty")
+
+    repo_root = repo_root.resolve()
+    sha: str | None = None
+    graders: dict[str, Path | None] = {}
+    if materialize_cmd:
+        for tid in ids:
+            g = _grader_dir_for(tid, grader_dir, grader_root)
+            if not g.is_dir():
+                raise GraderLeakError(f"grader dir {g} is not a directory")
+            graders[tid] = None  # checked against every materialized trial repo
+    else:
+        sha = resolve_commit_sha(repo_root, commit)
+        for tid, tpath in zip(ids, tasks):
+            graders[tid] = check_grader_isolation(repo_root, _grader_dir_for(tid, grader_dir, grader_root), tpath)
+
+    summary: dict[str, Any] = {
+        "repo_root": repo_root.as_posix(),
+        "commit": sha or "materialized",
+        "arms": [a["name"] for a in arms],
+        "tasks": ids,
+        "trials": trials,
+        "planned_records": len(arms) * len(ids) * trials,
+        "dry_run": dry_run,
+        "records": 0,
+        "void": 0,
+        "success": 0,
+    }
+    if dry_run:
+        return summary
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+    for trial in range(1, trials + 1):
+        for tid, tpath in zip(ids, tasks):
+            for arm in arms:
+                rec = _run_arm_trial(
+                    arm, tid, texts[tid], tpath, trial, repo_root, sha, graders[tid],
+                    _grader_dir_for(tid, grader_dir, grader_root) if materialize_cmd else None,
+                    verify_cmd, materialize_cmd, timeout,
+                )  # fmt: skip
+                if out_path is not None:
+                    with out_path.open("a", encoding="utf-8", newline="\n") as fh:
+                        fh.write(json.dumps(rec, ensure_ascii=False, sort_keys=True) + "\n")
+                summary["records"] += 1
+                summary["void"] += 1 if rec["void"] else 0
+                summary["success"] += 1 if rec["success"] else 0
+    return summary
 
 
 def format_markdown(summary: dict[str, Any]) -> str:
@@ -293,10 +928,50 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--verify-cmd", default=None, help="Deterministic mechanical scoring command")
     parser.add_argument("--agent-cmd", default=None, help="Optional agent command executed before verify-cmd")
     parser.add_argument("--grader-dir", type=Path, default=None, help="grader directory OUTSIDE the repo (verify-cmd runs there, after the agent)")
-    parser.add_argument("--task", type=Path, default=None, help="task file; its text is the agent's only stdin (needs --grader-dir)")
+    parser.add_argument("--task", type=Path, action="append", default=None, help="task file; its text is the agent's only stdin (needs --grader-dir). Repeatable with --arms; the file stem is the task id")
     parser.add_argument("--output-json", type=Path, default=None, help="Optional path to write JSON summary")
     parser.add_argument("--dry-run", action="store_true", help="Validate commit and print plan without running trials")
+    parser.add_argument("--materialize-cmd", default=None, help="Build the trial repo with this command instead of a worktree; uses {dest} (not yet existing) and optional {task_id}")
+    parser.add_argument("--arms", type=Path, default=None, help="Multi-arm mode: JSON list of {name, agent_cmd, env?, env_passthrough?, setup_cmd?, isolate?, timeout_sec?}")
+    parser.add_argument("--out", type=Path, default=None, help="Multi-arm mode: append one JSON Lines record per trial to this file")
+    parser.add_argument("--grader-root", type=Path, default=None, help="Multi-arm mode: per-task graders at <root>/<task id> (alternative to --grader-dir)")
+    parser.add_argument("--timeout", type=float, default=None, help="Multi-arm mode: seconds allowed for the agent and for the grader (arm timeout_sec overrides)")
     args = parser.parse_args(argv)
+
+    if args.arms is not None:
+        if args.agent_cmd is not None or args.manifest is not None:
+            parser.error("--arms is multi-arm mode: agent commands live in the arms file (no --agent-cmd/--manifest)")
+        if not args.verify_cmd:
+            parser.error("--verify-cmd is required with --arms")
+        if args.out is None and not args.dry_run:
+            parser.error("--out is required with --arms")
+        try:
+            summary = run_arms(
+                repo_root=args.repo_root,
+                commit=args.commit or "HEAD",
+                arms=load_arms(args.arms),
+                tasks=args.task or [],
+                trials=args.trials if args.trials is not None else 1,
+                verify_cmd=args.verify_cmd,
+                out_path=args.out,
+                grader_dir=args.grader_dir,
+                grader_root=args.grader_root,
+                materialize_cmd=args.materialize_cmd,
+                timeout=args.timeout,
+                dry_run=args.dry_run,
+            )
+        except (ValueError, RuntimeError) as exc:  # includes GraderLeakError: refused, fail closed
+            sys.stderr.write(f"run_replay: refused: {exc}\n")
+            return 3
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+        if args.output_json is not None:
+            args.output_json.parent.mkdir(parents=True, exist_ok=True)
+            args.output_json.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        return 1 if summary["void"] else 0
+    if args.out is not None or args.grader_root is not None or args.timeout is not None:
+        parser.error("--out/--grader-root/--timeout are multi-arm options and need --arms")
+    if args.task is not None and len(args.task) > 1:
+        parser.error("several --task values need --arms")
 
     manifest_data: dict[str, Any] = {}
     if args.manifest is not None:
@@ -304,7 +979,8 @@ def main(argv: list[str] | None = None) -> int:
     grader_dir = args.grader_dir if args.grader_dir is not None else (
         Path(manifest_data["grader_dir"]) if manifest_data.get("grader_dir") else None
     )
-    task = args.task if args.task is not None else (Path(manifest_data["task"]) if manifest_data.get("task") else None)
+    cli_task = args.task[0] if args.task else None
+    task = cli_task if cli_task is not None else (Path(manifest_data["task"]) if manifest_data.get("task") else None)
 
     commit = args.commit or manifest_data.get("commit") or "HEAD"
     trials = args.trials if args.trials is not None else int(manifest_data.get("trials", 10))
@@ -324,8 +1000,9 @@ def main(argv: list[str] | None = None) -> int:
             dry_run=args.dry_run,
             grader_dir=grader_dir,
             task=task,
+            materialize_cmd=args.materialize_cmd,
         )
-    except ValueError as exc:  # includes GraderLeakError: refused, fail closed
+    except (ValueError, RuntimeError) as exc:  # includes GraderLeakError: refused, fail closed
         sys.stderr.write(f"run_replay: refused: {exc}\n")
         return 3
     print(format_markdown(summary))

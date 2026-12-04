@@ -41,6 +41,14 @@ Choose the mode strictly matching what changed:
      2. **Known-Bugfix Benchmark (`execution` role)**: Frozen pre-fix commits scored by hidden regression tests held in the grader dir (optionally plus `vs revert-check` on the agent's new tests) -> measure `Pass Rate (pass@1 & pass^k)`, `Unplanned Edits`, and `Retries/Friction`.
      3. **Stop-Condition & Hub-Escalation Compliance Benchmark (`reasoning` / `execution`)**: Scripted triggers for escalation-ladder stop ([escalation-ladder.md](../../principles/escalation-ladder.md)), shared-hub escalation ([feature-planned.md](../../playbooks/feature-planned.md)), and `decision-ledger.md` conflicts -> measure ladder adherence `k/N`.
 
+### Mode B2 — Multi-Arm Benchmark (v0.6, `docs/design/v0.6-benchmark.md`)
+- **When to use**: comparing setups (for example vanilla vs. verifystack) on a task corpus, not one change on one snapshot.
+- **Run**: `python3 scripts/run_replay.py --arms arms.json --task t1.md --task t2.md --trials 3 --grader-root <graders> --verify-cmd <cmd> --out results.jsonl [--materialize-cmd "python materialize.py {task_id} {dest}"] [--timeout 1800]`. `arms.json` is a list of `{name, agent_cmd, env?, env_passthrough?, setup_cmd?, isolate?, timeout_sec?}`; arms interleave per trial.
+- **Vanilla isolation**: each trial gets an empty `HOME`, `XDG_*`, `CLAUDE_CONFIG_DIR` and `CODEX_HOME` and an allowlisted environment; the user's config is never copied. Auth only through `env_passthrough` (for example an API key). A subscription login does not exist in an empty config dir: use `claude setup-token` and pass its token, or an API key. The runner never authenticates. A config root that is not empty before `setup_cmd` voids the trial (`void: true`, agent not run); entries the agent creates are recorded, not voided.
+- **Record per trial**: grader exit and JSON, `timed_out`, usage (cost and tokens when the agent prints Claude Code JSON or Codex `--json`, else null), final message (4 KB), diff stats, and `done_claim`, a keyword **heuristic** only (the judge decides).
+- **Report**: `python3 scripts/replay_report.py results.jsonl --compare A2 A0` prints per arm x task success rate, voids, mean cost, done-claim mismatch rate (claimed complete, grader failed) and a paired-by-task bootstrap CI (fixed seed).
+- The leak check of Mode B applies to every materialized trial repo too.
+
 ## Core Behavioral Metrics (Baseline vs. Candidate)
 - `First-pass verdict`: [verify](../verify/SKILL.md) verdict of the first review round (PASS / FAIL / INCONCLUSIVE counts; CONFIRMED and PLAUSIBLE counts).
 - `CONFIRMED recall` on seeded defects and `false-CONFIRMED rate` on benign controls (critical for `verifier` upgrades), plus the `INCONCLUSIVE rate`.
