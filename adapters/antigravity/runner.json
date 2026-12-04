@@ -3,7 +3,10 @@
   "argv": [
     "agy", "-p", "{prompt}",
     "--output-format", "json",
-    "--json-schema", "{schema}"
+    "--json-schema", "{schema}",
+    "--model", "{model}",
+    "--effort", "{effort}",
+    "--disable-slash-commands"
   ],
   "extract": "agy-json",
   "stdin": "none",

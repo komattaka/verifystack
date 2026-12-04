@@ -71,6 +71,8 @@ def render(tool: str, state: Dict[str, Any], block: bool, payload: Dict[str, Any
     msg = message(state)
     # Claude Code and Codex mark a turn that a Stop hook already continued; never loop on it.
     blocking = block and state.get("state") not in OK_STATES and payload.get("stop_hook_active") is not True
+    if tool == "antigravity":  # its Stop payload marks a turn a hook already continued: never loop on it
+        blocking = blocking and payload.get("continuationActive") is not True
     if tool in ("claude-code", "codex"):
         if blocking:
             return "", msg + "\n", 2  # exit 2: the agent keeps working with this reason

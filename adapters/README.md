@@ -10,6 +10,7 @@ privileged: every tool gets the same file set, shaped as that tool requires.
 | `<tool>/agents/verifystack-verifier.*` | the only role the kit defines (D8): an in-session verifier, recorded as `attested_by: self` |
 | `<tool>/hooks.json` (Claude Code: `settings.hooks.json`) | end-of-turn reminder via `stop_hook.py`; non-blocking by default (D7) |
 | `stop_hook.py` | one script for every tool: runs `vs status --json`, prints the reminder in the tool's shape |
+| `antigravity/trial_repo.py` | builds a throwaway trial repo (optionally with a seeded defect) to exercise the Antigravity runner on your own machine |
 
 End-of-turn hooks are **non-blocking by default**: they print the stale-verdict status and
 let the turn end. Add `--block` to the hook command only if you want the agent kept

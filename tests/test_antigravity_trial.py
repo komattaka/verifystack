@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""The Antigravity trial repo builder and runner plumbing, with a fake `agy` on PATH.
+
+No Antigravity CLI is ever called: the fake only records its argv and answers with an
+envelope shaped like the vendor docs describe (not recorded output; pending an owner run).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+TESTS = Path(__file__).resolve().parent
+sys.path.insert(0, str(TESTS))
+
+from test_verdict import CATS, KIT_ROOT  # noqa: E402
+
+sys.path.insert(0, str(KIT_ROOT / "adapters" / "antigravity"))
+import trial_repo  # noqa: E402
+
+FAKE_AGY = r'''#!%(py)s
+import json, os, re, subprocess, sys
+
+args = sys.argv[1:]
+Path = __import__("pathlib").Path
+Path(os.environ["AGY_ARGV_LOG"]).write_text(json.dumps(args), encoding="utf-8")
+prompt = args[args.index("-p") + 1]
+schema = json.loads(Path(args[args.index("--json-schema") + 1]).read_text("utf-8"))
+assert "$schema" not in schema and "$id" not in schema
+
+def vs(kind):
+    argv = re.search(r"`(python3 [^`]*? " + kind + r" [^`]*)`", prompt).group(1).split()
+    argv[0] = sys.executable
+    return argv
+
+def out(argv):
+    return subprocess.run(argv, capture_output=True, check=True).stdout.decode("utf-8")
+
+pid = json.loads(out(vs("patch-id") + ["--json"]))["patch_id"]
+diff = out(vs("diff"))
+paths = sorted({l[6:] for l in diff.splitlines() if l.startswith(("+++ b/", "--- a/")) and l[6:] != "dev/null"})
+doc = {"schema": "verifystack/findings@1", "patch_id": pid,
+       "verifier": {"tool": "self-claimed", "model": "self-claimed", "model_family": "self", "tier": "light"},
+       "coverage": {"paths_reviewed": paths, "categories_checked": %(cats)s},
+       "findings": [], "summary": "fake review"}
+print(json.dumps({"conversation_id": "c1", "status": "SUCCESS", "response": json.dumps(doc),
+                  "duration_seconds": 1.0, "num_turns": 1, "structured_output": doc}))
+''' % {"py": sys.executable, "cats": repr(CATS)}
+
+
+class TrialRepoTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+
+    def git(self, repo: Path, *args: str) -> str:
+        return subprocess.run(["git", *args], cwd=str(repo), capture_output=True, check=True).stdout.decode("utf-8")
+
+    def test_refuses_a_non_empty_directory(self) -> None:
+        (self.tmp / "keep.txt").write_text("x", encoding="utf-8")
+        with self.assertRaises(SystemExit):
+            trial_repo.build(self.tmp, False)
+
+    def test_seeded_defect_is_staged_and_tests_still_pass(self) -> None:
+        repo = self.tmp / "seeded"
+        trial_repo.build(repo, True)
+        self.assertIn("values.sort()", self.git(repo, "diff", "--cached"))
+        proc = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "tests"], cwd=str(repo), capture_output=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)  # the defect is not covered by any test
+
+    def test_clean_trial_end_to_end_with_a_fake_agy(self) -> None:
+        repo = self.tmp / "clean"
+        trial_repo.build(repo, False, model="my-model-slug")
+        self.assertNotIn("values.sort()", self.git(repo, "diff", "--cached"))
+        for rel in (".agents/agents/verifystack-verifier.md", ".agents/hooks.json", ".agents/skills"):
+            self.assertTrue((repo / rel).exists(), rel)
+        bindir = self.tmp / "bin"
+        bindir.mkdir()
+        agy = bindir / "agy"
+        agy.write_text(FAKE_AGY, encoding="utf-8")
+        agy.chmod(0o755)
+        log = self.tmp / "argv.json"
+        env = dict(os.environ, PATH=str(bindir) + os.pathsep + os.environ["PATH"], AGY_ARGV_LOG=str(log))
+        vs = [sys.executable, str(repo / ".verifystack" / "scripts" / "vs.py")]
+
+        def run(*args: str) -> subprocess.CompletedProcess:
+            return subprocess.run(vs + list(args), cwd=str(repo), env=env, capture_output=True)
+
+        gate = run("gate", "--full")
+        self.assertEqual(gate.returncode, 0, gate.stdout + gate.stderr)
+        review = run("review", "--runner", "--author-tool", "antigravity", "--author-model", "x", "--author-tier", "standard")
+        self.assertEqual(review.returncode, 0, review.stdout + review.stderr)
+        self.assertEqual(run("verdict", "check").returncode, 0)
+        argv = json.loads(log.read_text("utf-8"))
+        self.assertEqual(argv[argv.index("--model") + 1], "my-model-slug")
+        self.assertEqual(argv[argv.index("--effort") + 1], "medium")  # two files exceed verdict.small: the standard tier
+        verdicts = sorted((repo / ".verifystack" / "verdicts").glob("*.json"))
+        doc = json.loads(verdicts[0].read_text("utf-8")) if verdicts else {}
+        self.assertEqual(doc.get("verdict"), "PASS", doc)
+        self.assertEqual(doc["verifier"]["attested_by"], "vs")
+        self.assertEqual(doc["runner"]["outcome"], "ok")
+        # the Stop hook runs with .agents/ as its cwd: the relative path in hooks.json must resolve
+        hook = json.loads((repo / ".agents" / "hooks.json").read_text("utf-8"))["verifystack"]["Stop"][0]["command"]
+        cmd = hook.replace("python3", sys.executable, 1).split()
+        proc = subprocess.run(cmd, cwd=str(repo / ".agents"), input=b"{}", capture_output=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("PASS", (proc.stdout + proc.stderr).decode("utf-8"))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -225,6 +225,9 @@ class Extraction:
     denials: int = 0
 
 
+_AGY_DENIAL_WORDS = (b"denied", b"refused", b"not permitted", b"not allowed", b"permission", b"approval")
+
+
 def _json_object(raw: bytes) -> Optional[Dict[str, Any]]:
     try:
         data = json.loads(raw.decode("utf-8-sig").strip(), parse_constant=findings._reject_constant)
@@ -254,9 +257,11 @@ def extract(kind: str, exit_code: Optional[int], stdout: bytes, stderr: bytes, l
       is ``recovered`` (D9); ``permission_denials`` that is not a list is ``denied``.
     - ``codex-last-message``: the ``--output-last-message`` file is one JSON object.
     - ``agy-json``: ``agy -p --output-format json --json-schema``: ``status`` must be
-      ``SUCCESS`` (it exits 0 on a denied action, so the status and a stderr denial
-      notice are checked) and ``structured_output`` an object. A stderr denial notice on a
-      ``SUCCESS`` run with a structured object is ``recovered`` (D9).
+      ``SUCCESS`` (documented values: SUCCESS ERROR CANCELED INTERRUPTED INVALID WAITING
+      RUNNING; agy exits 0 on a denied action, so ``denied_actions`` and a stderr denial
+      notice are checked), ``error`` empty, no ``AGY_ERROR`` line on stderr, and
+      ``structured_output`` an object. A denial on a ``SUCCESS`` run with a structured
+      object is ``recovered`` (D9).
     - ``grok-json``: the output contract is undocumented, so only a top-level object that
       is itself a findings document (``schema: verifystack/findings@1``) is accepted.
     """
@@ -305,14 +310,23 @@ def extract(kind: str, exit_code: Optional[int], stdout: bytes, stderr: bytes, l
             if "deni" in low or low in ("waiting",):
                 return Extraction(None, status, "denied", f"status {status!r}")
             return Extraction(None, status, "error", f"status {status!r} (only SUCCESS is accepted)")
-        soft_denied = b"denied" in stderr.lower()  # soft-denied actions exit 0 and print a notice on stderr
+        low_err = stderr.lower()
+        if env.get("error") or b"agy_error" in low_err:  # a failed turn must never read as a success
+            return Extraction(None, status, "error", "error field or AGY_ERROR line on a SUCCESS envelope")
+        listed = env.get("denied_actions")  # named by the agy 1.5.4 release notes, absent from the docs page
+        if listed is not None and not isinstance(listed, list):
+            return Extraction(None, "denied_actions", "denied", "denied_actions is not a list")
+        # soft-denied actions exit 0; the stderr notice wording is unverified (pending owner run), so
+        # any of these words counts as a denial: a missed notice would hide a lost probe.
+        soft_denied = bool(listed) or any(word in low_err for word in _AGY_DENIAL_WORDS)
         structured = env.get("structured_output")
         if not isinstance(structured, dict):
             if soft_denied:
-                return Extraction(None, status, "denied", "stderr reports a denied action, no result")
+                return Extraction(None, status, "denied", "a denied action was reported, no result")
             return Extraction(None, status, "refused", "no structured_output object")
-        if soft_denied:  # SUCCESS with a result: recovered (D9); the count is unknown, at least one
-            return Extraction(_dump(structured), status, "recovered", "stderr reports a denied action", 1)
+        if soft_denied:  # SUCCESS with a result: recovered (D9); the count is len(denied_actions) or at least one
+            return Extraction(_dump(structured), status, "recovered", "a denied action was reported",
+                              len(listed) if listed else 1)
         return Extraction(_dump(structured), status, "ok")
     if kind == "grok-json":
         obj = _json_object(stdout)

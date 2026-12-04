@@ -590,6 +590,56 @@ class ExtractorTests(unittest.TestCase):
         ext = self._x("agy-json", 0, {"status": "SUCCESS"}, stderr=b"notice: run_command was denied")
         self.assertEqual(ext.outcome, "denied")
 
+    # Envelope shapes below come from the vendor docs (antigravity.google/docs/cli/headless, read
+    # 2026-12-04) and the agy 1.5.4 release notes, NOT from recorded output: pending an owner run.
+    def test_agy_documented_envelopes(self) -> None:
+        zero_usage = {"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "cache_read_tokens": 0, "total_tokens": 0}
+        ok = {"conversation_id": "c1", "status": "SUCCESS", "response": json.dumps(self.DOC), "duration_seconds": 3.5,
+              "num_turns": 1, "structured_output": self.DOC, "json_schema": {"type": "object"}, "usage": zero_usage}
+        unknown_model = {"conversation_id": "", "status": "ERROR", "response": "", "duration_seconds": 0,
+                         "error": "invalid model selection: nope", "num_turns": 0, "usage": zero_usage}
+        cases = [
+            (0, ok, b"", "ok", 0),
+            (0, dict(ok, denied_actions=[]), b"", "ok", 0),
+            (0, dict(ok, denied_actions=[{"tool": "run_command"}, {"tool": "run_command"}]), b"", "recovered", 2),
+            (0, {k: v for k, v in ok.items() if k != "structured_output"}, b"", "refused", 0),
+            (0, dict({k: v for k, v in ok.items() if k != "structured_output"}, denied_actions=[{"tool": "run_command"}]),
+             b"", "denied", 0),
+            (0, dict(ok, denied_actions="run_command"), b"", "denied", 0),
+            (0, dict(ok, error="the model API failed"), b"", "error", 0),
+            (0, ok, b'AGY_ERROR: {"short_error":"x"}\n', "error", 0),
+            (0, ok, b"warning: run_command was refused, allow it with permissions.allow\n", "recovered", 1),
+            (1, unknown_model, b"error: invalid model selection\n", "error", 0),
+            (3, ok, b'AGY_ERROR: {"short_error":"x"}\n', "error", 0),
+        ]
+        for status in ("ERROR", "CANCELED", "INTERRUPTED", "INVALID", "RUNNING"):
+            cases.append((0, dict(ok, status=status), b"", "error", 0))
+        cases.append((0, dict(ok, status="WAITING"), b"", "denied", 0))
+        for code, env, err, outcome, denials in cases:
+            with self.subTest(code=code, status=env.get("status"), err=err, outcome=outcome):
+                ext = self._x("agy-json", code, env, stderr=err)
+                self.assertEqual(ext.outcome, outcome)
+                self.assertEqual(ext.denials, denials)
+                self.assertEqual(ext.findings_raw is not None, outcome in ("ok", "recovered"))
+
+    def test_shipped_antigravity_adapter_matches_the_documented_cli(self) -> None:
+        adir = KIT_ROOT / "adapters" / "antigravity"
+        cfg = json.loads((adir / "runner.json").read_text("utf-8"))
+        argv = cfg["argv"]
+        self.assertEqual(argv[:3], ["agy", "-p", "{prompt}"])
+        self.assertEqual(argv[argv.index("--json-schema") + 1], "{schema}")  # a path to the sanitized copy
+        self.assertEqual(argv[argv.index("--output-format") + 1], "json")
+        self.assertEqual(argv[argv.index("--model") + 1], "{model}")  # the recorded model is what agy ran
+        self.assertEqual(argv[argv.index("--effort") + 1], "{effort}")
+        self.assertIn("--disable-slash-commands", argv)  # a brief is never expanded as a slash command
+        for forbidden in ("--dangerously-skip-permissions", "--print-timeout"):
+            self.assertNotIn(forbidden, argv)  # vs owns the timeout and never auto-approves
+        self.assertEqual(cfg["stdin"], "none")
+        hooks_cfg = json.loads((adir / "hooks.json").read_text("utf-8"))
+        # a hook runs with the directory of hooks.json (.agents/) as its cwd
+        handler = hooks_cfg["verifystack"]["Stop"][0]
+        self.assertTrue(handler["command"].startswith("python3 ../.verifystack/adapters/stop_hook.py "), handler)
+
     def test_recovered_carries_the_document_and_the_count(self) -> None:
         env = {"type": "result", "subtype": "success", "is_error": False, "structured_output": self.DOC,
                "permission_denials": [{"tool_name": "Bash"}, {"tool_name": "Bash"}, {"tool_name": "Write"}]}
@@ -662,6 +712,8 @@ class StopHookRenderTests(unittest.TestCase):
         self.assertEqual(stop_hook.render("claude-code", self.NONE, True, {"stop_hook_active": True})[2], 0)
         self.assertIn("followup_message", json.loads(stop_hook.render("grok-build", self.NONE, True, {})[0]))
         self.assertEqual(json.loads(stop_hook.render("antigravity", self.NONE, True, {})[0])["decision"], "continue")
+        out, _, code = stop_hook.render("antigravity", self.NONE, True, {"continuationActive": True})
+        self.assertEqual((json.loads(out), code), ({}, 0))  # never ask twice in one turn
         unknown = {"state": "unknown", "problems": ["x"]}
         self.assertEqual(stop_hook.render("claude-code", unknown, True, {})[2], 2)  # fail closed when opted in
 

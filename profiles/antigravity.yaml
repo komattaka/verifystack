@@ -1,14 +1,15 @@
 # Antigravity Harness Profile (Gemini-priority quota optimization)
 # Maps the abstract roles to Antigravity Plan/Execute phases and subagent tiers. Orchestrator mode
 # may decompose work natively; its planner reviewing its executor is never the verifier (D8).
-# Model names are aliases: set the ones your account offers.
+# Model names are `agy models` slugs (agy 1.5.4, 2026-12-04); the headless runner passes them to
+# `agy --model` and an unknown slug fails the run (INCONCLUSIVE), so set the ones your account offers.
 harness: antigravity
 orchestration: native
 
 tiers:  # ordered low -> high; names fixed by the kit
-  light: {model: gemini-flash, effort: low}
-  standard: {model: gemini-flash, effort: medium}
-  high: {model: gemini-pro, effort: high}
+  light: {model: gemini-4-hydrogen-low, effort: low}
+  standard: {model: gemini-4-neon-medium, effort: medium}
+  high: {model: gemini-4-neon-high, effort: high}
 
 roles:
   reasoning:
