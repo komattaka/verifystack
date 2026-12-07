@@ -210,6 +210,22 @@ class VerifierSettingsTests(unittest.TestCase):
             self.assertNotIn(str(KIT_ROOT), raw)  # no rule for the author repo
         self.assertFalse([r for r in self.allow() if r.startswith(("read_file", "unsandboxed"))])  # none without read_dirs
 
+    def test_write_rule_for_the_probe_dir_only(self) -> None:
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            probe = Path(td) / ".verifystack-probe"
+            probe.mkdir()
+            allow = json.loads(runner.verifier_settings([], [probe]))["permissions"]["allow"]
+            self.assertIn(f"write_file({probe})", allow)
+            self.assertIn(f"write_file({probe.resolve()})", allow)
+            writes = [r for r in allow if r.startswith("write_file")]
+            self.assertTrue(all(r.endswith(".verifystack-probe)") for r in writes), writes)
+            self.assertTrue(all("*" not in r for r in writes), writes)
+            self.assertNotIn("write_file", allow)  # never a bare tool
+            self.assertNotIn(f"write_file({Path(td)})", allow)  # nothing covers the clone root
+            self.assertNotIn(f"write_file({Path(td).resolve()})", allow)
+        self.assertFalse([r for r in self.allow() if r.startswith("write_file")])  # none without write_dirs
+
     def test_placeholder_substitution_does_not_rescan_the_json(self) -> None:
         raw = runner.verifier_settings()
         out = runner.render_argv(["agy", "--settings", "{settings}"], {"settings": raw})

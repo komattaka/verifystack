@@ -354,7 +354,7 @@ VERIFIER_TOOL_PREFIXES = (
 )
 
 
-def verifier_settings(read_dirs: Sequence[Path] = ()) -> str:
+def verifier_settings(read_dirs: Sequence[Path] = (), write_dirs: Sequence[Path] = ()) -> str:
     """Inline ``--settings`` JSON: ``permissions.allow`` rules so a headless verifier can read and reproduce.
 
     Headless runs cannot prompt, so every command without a rule is denied automatically. Commands are
@@ -376,6 +376,10 @@ def verifier_settings(read_dirs: Sequence[Path] = ()) -> str:
     ``read_dirs`` are directories outside the agy workspace that the verifier must read (the runner temp
     dir): each becomes ``read_file(<dir>)``, a prefix rule (owner run 2026-12-07: ``<dir>/**`` does not
     match, a bare ``read_file`` allows everything and is never used). Reads inside the cwd need no rule.
+
+    ``write_dirs`` are the only places the verifier may write (the clone's ``.verifystack-probe/``): each becomes
+    ``write_file(<dir>)``, a prefix rule (owner run 2026-12-07: headless agy denies a write without a rule even
+    inside the workspace). There is never a bare ``write_file`` and never a rule that covers the clone root.
     """
     rules = list(VERIFIER_TOOL_PREFIXES)
     allow = [f"command({r})" for r in rules]
@@ -385,6 +389,12 @@ def verifier_settings(read_dirs: Sequence[Path] = ()) -> str:
             if form not in seen:
                 seen.append(form)
     allow += [f"read_file({form})" for form in seen]
+    wseen: List[str] = []
+    for d in write_dirs:
+        for form in (str(d), str(d.resolve())):
+            if form not in wseen:
+                wseen.append(form)
+    allow += [f"write_file({form})" for form in wseen]
     return json.dumps({"permissions": {"allow": allow}}, separators=(",", ":"))
 
 
@@ -943,6 +953,8 @@ def run(
             review.write_brief(root, binding, brief, meta)
             transport = gemini_schema(fschema) if rcfg.schema_dialect == "gemini" else runner_schema(fschema)
             schema_json = json.dumps(transport, separators=(",", ":"))
+            probe_dir = wt.path / ".verifystack-probe"
+            probe_dir.mkdir(exist_ok=True)  # the one place the verifier may write
             schema_copy = wt.tmp / "findings.runner.schema.json"  # outside both trees
             schema_copy.write_text(schema_json + "\n", encoding="utf-8")
             last_message = wt.tmp / "last-message.json"
@@ -954,7 +966,7 @@ def run(
                 "effort": launch_effort,
                 "prompt": brief,
                 "last_message": str(last_message),
-                "settings": verifier_settings([wt.tmp]),
+                "settings": verifier_settings([wt.tmp], [probe_dir]),
             }
             argv = render_argv(rcfg.argv, values)
             before = tree_snapshot(root)
