@@ -79,7 +79,11 @@ recorded output of `vs review --runner` and plain `agy -p` calls on the owner's 
 | Clone isolation: vs commands (`patch-id`, `diff`, `decision active`, unittest) work under the admin sandbox | verified | owner run 2026-12-07 |
 | What `command(<target>)` matches beyond an exact command: arguments after the target (`git status --short` under `command(git status)` appears to match), a partial-token prefix such as `command(python3 .verifystack-probe/)`, and chained shapes (`;`, `&&`, `|`) | pending owner run | owner run |
 | `--settings` as a file path instead of an inline JSON string (help says both work) | pending owner run | help |
-| The allow-listed commands run unprompted on a real review (at least the first three ran, owner run 2026-12-07); whether a whole review completes with the temp-dir read rule | pending owner run | owner run |
+| The allow-listed commands (prefix-by-tool list, `read_file(<temp dir>)`, `write_file(<clone>/.verifystack-probe)`) suffice: a whole review completes with no denial | verified (owner run 2026-12-07) | owner run |
+| A full `vs review --runner` completes on agy 1.5.25 (admin-enforced sandbox, clone isolation, `gemini-4-neon-medium`, tier standard); the derived Gemini schema returns structured output | verified (owner run 2026-12-07) | owner run |
+| Clean trial repo: verdict PASS (exit 0), `outcome ok`, `status SUCCESS`, `verdict check` exits 0; about 105 s and 38.7k total tokens; no extra worktree left in the author repo | verified (owner run 2026-12-07) | owner run |
+| Seeded-defect trial repo: verdict FAIL (exit 1) with one CONFIRMED finding (`calc/stats.py:15`, `contract`, root cause `input-list-mutated`) carrying a repro (`python3 .verifystack-probe/probe_mutation.py`, exit 1, input list mutated); about 83 s and 38k total tokens | verified (owner run 2026-12-07) | owner run |
+| The verifier writes its probe file under `.verifystack-probe/` and runs it with one plain command | verified (owner run 2026-12-07) | owner run |
 | `--print-timeout` default unlimited; on expiry partial output and exit 0 | verified (binary); not passed, vs owns the timeout | binary |
 | Hook file `.agents/hooks.json`: named hooks at the top level, `Stop` is a flat handler list, `type: command`, `timeout` seconds | verified | docs, binary |
 | Stop hook output `{"decision": "continue", "reason": ...}`; any other value lets the agent stop; stdin carries `continuationActive` | verified | docs, binary |
