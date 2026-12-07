@@ -70,7 +70,7 @@ print(json.dumps({"conversation_id": "c1", "status": "SUCCESS", "response": json
 
 class TrialRepoTests(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(self._tmp.cleanup)
         self.tmp = Path(self._tmp.name)
 
