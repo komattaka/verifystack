@@ -23,6 +23,9 @@ from test_verdict import CATS, KIT_ROOT  # noqa: E402
 sys.path.insert(0, str(KIT_ROOT / "adapters" / "antigravity"))
 import trial_repo  # noqa: E402
 
+sys.path.insert(0, str(KIT_ROOT / "scripts"))
+from verifystack import profiles, runner  # noqa: E402
+
 FAKE_AGY = r'''#!%(py)s
 import json, os, re, subprocess, sys
 
@@ -32,6 +35,18 @@ Path(os.environ["AGY_ARGV_LOG"]).write_text(json.dumps(args), encoding="utf-8")
 prompt = args[args.index("-p") + 1]
 schema = json.loads(Path(args[args.index("--json-schema") + 1]).read_text("utf-8"))
 assert "$schema" not in schema and "$id" not in schema
+
+def walk(node):  # the Gemini function-declaration dialect: a type on every node, no unsupported keywords
+    assert isinstance(node.get("type"), str), node
+    assert not {"const", "additionalProperties", "pattern"} & set(node), node
+    for sub in (node.get("properties") or {}).values():
+        walk(sub)
+    if "items" in node:
+        walk(node["items"])
+
+walk(schema)
+settings = json.loads(args[args.index("--settings") + 1])
+assert all(r.startswith("command(") for r in settings["permissions"]["allow"]), settings
 
 def vs(kind):
     argv = re.search(r"`(python3 [^`]*? " + kind + r" [^`]*)`", prompt).group(1).split()
@@ -74,6 +89,20 @@ class TrialRepoTests(unittest.TestCase):
         proc = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "tests"], cwd=str(repo), capture_output=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)  # the defect is not covered by any test
 
+    def test_a_model_slug_with_an_effort_suffix_gets_no_conflicting_effort(self) -> None:
+        for slug, expected in (("gemini-4-neon-medium", {"light": None, "standard": None, "high": None}),
+                               ("my-model-slug", {"light": "low", "standard": "medium", "high": "high"})):
+            with self.subTest(slug=slug):
+                repo = self.tmp / slug
+                trial_repo.build(repo, False, model=slug)
+                text = (repo / ".verifystack" / "profile.yaml").read_text(encoding="utf-8")
+                profile = profiles.parse(text)
+                for tier, effort in expected.items():
+                    self.assertEqual(profile.tiers[tier].get("effort"), effort, tier)
+                    self.assertEqual(profile.tiers[tier]["model"], slug)
+                    launch = runner.reconcile_effort(slug, profile.tiers[tier].get("effort"))
+                    self.assertEqual(launch, effort or "medium")  # a suffixed slug carries its own effort
+
     def test_clean_trial_end_to_end_with_a_fake_agy(self) -> None:
         repo = self.tmp / "clean"
         trial_repo.build(repo, False, model="my-model-slug")
@@ -113,6 +142,11 @@ class TrialRepoTests(unittest.TestCase):
         argv = json.loads(log.read_text("utf-8"))
         self.assertEqual(argv[argv.index("--model") + 1], "my-model-slug")
         self.assertEqual(argv[argv.index("--effort") + 1], "medium")  # two files exceed verdict.small: the standard tier
+        allow = json.loads(argv[argv.index("--settings") + 1])["permissions"]["allow"]
+        self.assertIn("command(git diff)", allow)
+        self.assertTrue(any(rule.endswith(" patch-id)") and ".verifystack/scripts/vs.py" in rule for rule in allow), allow)
+        self.assertNotIn("--dangerously-skip-permissions", argv)
+        self.assertNotIn("--mode", argv)
         verdicts = sorted((repo / ".verifystack" / "verdicts").glob("*.json"))
         doc = json.loads(verdicts[0].read_text("utf-8")) if verdicts else {}
         self.assertEqual(doc.get("verdict"), "PASS", doc)

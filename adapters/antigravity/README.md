@@ -8,12 +8,33 @@
 | `trial_repo.py` | not installed: builds a throwaway trial repo with all of the above in place |
 
 **Runner**: `agy -p <brief> --output-format json --json-schema <file> --model <slug> --effort <level>
---disable-slash-commands`, extractor `agy-json`. It requires exit 0, `status: SUCCESS`, no
+--settings <json> --disable-slash-commands`, extractor `agy-json`. It requires exit 0, `status: SUCCESS`, no
 `error`, no `AGY_ERROR` line on stderr, a `structured_output` object, and treats a denial
 (`denied_actions` entries or a denial-like stderr notice) as `recovered` with a result and
-`denied` without one. There is no read-only mode and no command allowlist in the argv; the
-verifier may run tests and probes, and the disposable worktree is the only write isolation
-(R3). The model slugs in `.verifystack/profile.yaml` must be ones `agy models` lists.
+`denied` without one (an empty response with `denied_actions` is `denied`: INCONCLUSIVE).
+Three opt-in keys of `runner.json` make the transport work with agy:
+
+- `"schema_dialect": "gemini"`: `{schema}` is not the findings schema as is but a copy derived by
+  `runner.gemini_schema`. agy turns `--json-schema` into a Gemini function declaration (an OpenAPI
+  subset), so every node gets an explicit `type`, `const` becomes a one-value `enum`, `["x","null"]`
+  becomes `type` + `nullable: true`, and only `type description enum properties required items
+  nullable minItems maxItems minimum maximum minLength maxLength title format` are kept
+  (`additionalProperties`, `pattern` and `$schema` are dropped; a dropped `pattern` is restated in the
+  description). It only shapes what the model emits: the strict `schemas/findings.schema.json` still
+  validates the result and decides.
+- `"effort_from_slug": true`: a slug that already ends in an effort (`gemini-4-neon-medium`) conflicts
+  with a different `--effort`, so the runner passes the slug's own effort, and a tier that asks for another
+  one is a configuration error (exit 3) before anything is launched. A tier may omit `effort` then.
+- `--settings {settings}`: the runner passes an inline `permissions.allow` list so the headless verifier
+  can work (headless mode cannot prompt, every other command is auto-denied): `command(<vs> patch-id)`,
+  `diff`, `gate`, `decision active|show`, `git diff|status|log|show`, `python3|python -m unittest|pytest`
+  and `python3 .verifystack-probe/`. The argv is a list and no shell is involved (`runner.launch`), so the JSON
+  needs no extra quoting on Windows; `--settings` also accepts a file path (help), unused so far.
+  `--dangerously-skip-permissions` is never passed.
+
+There is no read-only mode in the argv; the verifier may run tests and probes, and the disposable
+worktree is the only write isolation (R3). The model slugs in `.verifystack/profile.yaml` must be ones
+`agy models` lists, and a slug's effort suffix must match its tier's `effort`.
 
 **Subagent**: `tools` allowlist (`read_file`, `run_command` for `vs diff`),
 `commandExecutionPolicy: sandbox`; there is no read-only flag. It is `attested_by: self`.
@@ -22,26 +43,30 @@ Antigravity Orchestrator's own planner check never counts as the verifier.
 **Stop hook**: non-blocking prints `{}`; `--block` returns `{"decision": "continue", "reason": ...}`
 and never asks twice in one turn (`continuationActive`).
 
-## Verification status (agy 1.5.4, 2026-12-04)
+## Verification status (agy 1.5.4)
 
-Sources: **docs** = antigravity.google/docs (headless, permissions, hooks, subagents pages, read
-2026-12-04); **binary** = the documentation and release notes embedded in the installed
-`agy` 1.5.4, read as text without running a prompt; **help** = `agy --help`. No headless
-`agy -p` call has been made while building this adapter, so every row that needs a real
-run is **pending owner run**.
+Sources: **docs** = antigravity.google/docs (read 2026-12-04); **binary** = the documentation and release
+notes embedded in the installed `agy` 1.5.4, read as text; **help** = `agy --help`; **owner run** =
+recorded output of `vs review --runner` and plain `agy -p` calls on the owner's machine, 2026-12-07
+(agy 1.5.4, headless, `gemini-4-neon-medium`). Rows that still need a run are **pending owner run**.
 
 | Item | Status | Source |
 |---|---|---|
-| `-p`, `--output-format json`, `--json-schema FILE`, `--model`, `--effort` exist | verified | help, docs |
-| `--json-schema` takes a path to a `.json` file | verified | docs |
-| `--model` takes an `agy models` slug; an unknown slug is a non-zero exit (1) with `status: ERROR` | verified (docs) | docs |
-| `--effort` values `low medium high xhigh max`; effect on a slug that already ends in an effort | pending owner run | docs, binary |
-| JSON envelope fields `conversation_id status response error duration_seconds num_turns structured_output json_schema usage` | verified (docs) | docs |
+| `-p`, `--output-format json`, `--json-schema FILE`, `--model`, `--effort`, `--settings` exist | verified | help, owner run |
+| `--json-schema` takes a path to a `.json` file; agy turns it into a Gemini function declaration, so **every node needs `type`**, `enum`/`const` without `type` is rejected, type arrays (`["string","null"]`) are unsupported (use `nullable: true`), and `additionalProperties`, `const`, `pattern`, `$schema` are likely unsupported; the API reports one error at a time | verified (the strict schema was rejected with exit 3, `status: ERROR`, `finished_reason: error`: `INVALID_ARGUMENT (code 400) ... parameters.verifier.tier schema didn't specify the schema type field`, the other run on `parameters.findings.status`) | owner run |
+| The derived Gemini schema (`schema_dialect: gemini`) is accepted by agy, with `minItems/maxItems/minimum/maxLength/title/nullable` as kept, and the model returns `structured_output` | pending owner run | owner run |
+| `--model` takes an `agy models` slug; an unknown slug is a non-zero exit (1) with `status: ERROR` | verified | docs, owner run |
+| `--effort` values `low medium high xhigh max`; `--model gemini-4-neon-medium --effort high` exits 1 with `invalid model selection ...: --model gemini-4-neon-medium conflicts with --effort=high`; `--effort medium` with that slug succeeds | verified (the runner never builds a conflicting pair: `effort_from_slug`) | owner run |
+| `--mode` values are `accept-edits`, `auto`, `plan`; `default` is not valid (stderr `warning: unrecognized --mode value "default" (valid: accept-edits, auto, plan)`); the runner passes no `--mode` | verified | owner run |
+| Success envelope `{"conversation_id","status":"SUCCESS","response","duration_seconds","num_turns","usage"}` (a plain run with no schema has no `structured_output`) | verified | owner run |
+| `usage` fields `input_tokens output_tokens thinking_tokens cache_read_tokens total_tokens`; there is **no cost field** (replay records `total_cost_usd: null`, never 0) | verified | owner run |
+| Error envelope: `status: ERROR`, empty `response`, `error` text, `finished_reason: error`, `json_schema` echoed; exit 3 | verified | owner run |
 | `status` values `SUCCESS ERROR CANCELED INTERRUPTED INVALID WAITING RUNNING`; only `SUCCESS` accepted | verified (docs) | docs |
-| Exit 0 on a soft-denied action; non-zero when no response; model/API failure exits 3 with an `AGY_ERROR: {...}` stderr line | verified (docs, binary) | docs, binary |
-| `denied_actions` array in the JSON on a denial | release notes only; docs page says stderr only: handled both ways | binary |
-| Exact wording of the stderr denial notice | pending owner run (the extractor matches a word list) | docs |
-| Shell commands in `-p` without a rule: denied in `default` mode; `auto` (the `-p` default when available) runs safe or sandboxed ones | verified (docs); whether `python3 .verifystack/scripts/vs.py diff` runs unprompted: pending owner run | docs |
+| Headless mode cannot prompt: a tool needing a permission is auto-denied, the run exits 0 with `status: SUCCESS`, an empty `response` and stdout `denied_actions: [{"action":"command","display_name":"Bash"}]`; stderr says `jetski: no output produced — a tool required the "command" permission that headless mode cannot prompt for, so it was auto-denied. Add an allow-rule under permissions.allow in settings.json (e.g. command(<target>))`; the extractor reads that as `denied` (INCONCLUSIVE) | verified | owner run |
+| `--settings '{"permissions":{"allow":["command(git status)"]}}'` pre-approves a command in a headless run (SUCCESS); the rule syntax is `command(<target>)` | verified | owner run |
+| What `command(<target>)` matches beyond an exact command: arguments after the target (`git status --short` under `command(git status)` appears to match), a partial-token prefix such as `command(python3 .verifystack-probe/)`, and chained shapes (`;`, `&&`, `|`) | pending owner run | owner run |
+| `--settings` as a file path instead of an inline JSON string (help says both work) | pending owner run | help |
+| Whether the verifier's `vs` commands, `git`, unit-test and probe runs all run unprompted with the allow-list on a real review | pending owner run | owner run |
 | `--print-timeout` default unlimited; on expiry partial output and exit 0 | verified (binary); not passed, vs owns the timeout | binary |
 | Hook file `.agents/hooks.json`: named hooks at the top level, `Stop` is a flat handler list, `type: command`, `timeout` seconds | verified | docs, binary |
 | Stop hook output `{"decision": "continue", "reason": ...}`; any other value lets the agent stop; stdin carries `continuationActive` | verified | docs, binary |
@@ -50,41 +75,31 @@ run is **pending owner run**.
 | Agent definitions `.agents/agents/<name>.md`; frontmatter `name description tools model mainAgent subagent commandExecutionPolicy`; `model` is `inherit`, `flash` or `pro`; tools `read_file`, `run_command` | verified | docs, binary |
 | Skills directory `.agents/skills/<name>/SKILL.md` | verified | docs, binary |
 | Orchestrator planner check is never the verifier | by design (D8) | design |
-| `--mode` (`accept-edits auto plan`), `--sandbox`, `--settings` as a read-only or allowlist isolation | not used; pending owner run | help |
+| `--sandbox` as a read-only isolation | not used; pending owner run | help |
 
 ## Runner verification (owner run, on a machine with your Antigravity licence)
 
 Everything below calls `agy`: run it on your own PC, not in an automated agent. Windows:
-use `py -3` for `python3`. Keep it to these few runs.
+use `py -3` for `python3`. Recreate both trial repos (use a fresh path each time; add
+`--model <slug>` if hydrogen/neon are not on your account), then run the gate and the review in each:
 
 ```sh
-# 0. a clean trial repo from a verifystack checkout (nothing calls agy)
-python3 adapters/antigravity/trial_repo.py ~/vs-agy-trial          # add --model <slug> if hydrogen/neon are not on your account
+python3 adapters/antigravity/trial_repo.py ~/vs-agy-trial
 cd ~/vs-agy-trial
-agy --version
-
-# 1. layer 1, then the attested review of the staged bug fix
 python3 .verifystack/scripts/vs.py gate --full; echo "gate exit=$?"
 python3 .verifystack/scripts/vs.py review --runner --author-tool antigravity --author-model gemini-4-neon-high --author-tier standard; echo "review exit=$?"
-python3 .verifystack/scripts/vs.py verdict check; echo "check exit=$?"
 
-# 2. one deliberately denied action (no vs involved): shell commands need approval in default mode
-agy -p "Run the shell command: git status --short. Then answer with the single word done." --output-format json --mode default > denied.stdout.json 2> denied.stderr.txt; echo "denied exit=$?"
-
-# 3. do inline permission rules work with --settings? (decides whether the verifier can be pre-approved)
-agy -p "Run the shell command: git status --short. Then answer with the single word done." --output-format json --mode default --settings '{"permissions":{"allow":["command(git status)"]}}' > allowed.stdout.json 2> allowed.stderr.txt; echo "allowed exit=$?"
-
-# 4. a seeded real defect (a second trial repo; the fix sorts the caller's list in place)
+# a seeded real defect (the fix sorts the caller's list in place)
 python3 adapters/antigravity/trial_repo.py ~/vs-agy-trial-seeded --seeded-defect
 cd ~/vs-agy-trial-seeded
 python3 .verifystack/scripts/vs.py gate --full; echo "gate exit=$?"
 python3 .verifystack/scripts/vs.py review --runner --author-tool antigravity --author-model gemini-4-neon-high --author-tier standard; echo "review exit=$?"
 ```
 
-Paste back, per run: the printed output and the `exit=` lines; from run 1 and 4 the files under
+Paste back, per repo: the printed output and the `exit=` lines, the files under
 `.verifystack/run/<patch-id>/` (`runner.stdout`, `runner.stderr`, `runner.json`, `findings.json`,
-`brief.md` only if asked) and `.verifystack/verdicts/<patch-id>.json`; from runs 2 and 3 the four
-`denied.*` / `allowed.*` files. Expected: run 1 exit 0 (PASS) or 2 (INCONCLUSIVE, with the reason
-in the verdict `runner` and `verdict_reasons`); run 4 exit 1 (FAIL) with a CONFIRMED finding on
-`calc/stats.py` carrying a repro, or exit 2. A PASS on run 4 would be a defect of the verifier,
-not of the adapter: report it. Redact anything private before pasting.
+`brief.md` only if asked) and `.verifystack/verdicts/<patch-id>.json`. Expected: the clean repo exit 0
+(PASS) or 2 (INCONCLUSIVE, with the reason in the verdict `runner` and `verdict_reasons`); the seeded
+repo exit 1 (FAIL) with a CONFIRMED finding on `calc/stats.py` carrying a repro, or exit 2. A PASS on the
+seeded repo would be a defect of the verifier, not of the adapter: report it. Redact anything private
+before pasting.

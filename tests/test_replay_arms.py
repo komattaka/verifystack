@@ -470,6 +470,8 @@ class UsageAndDoneClaimTests(ArmsCase):
             "output_tokens": 45,
             "cache_creation_input_tokens": None,
             "cache_read_input_tokens": 30,
+            "thinking_tokens": None,
+            "total_tokens": None,
             "num_turns": 4,
             "duration_ms": 2500,
         })
@@ -483,6 +485,29 @@ class UsageAndDoneClaimTests(ArmsCase):
         rec = self.records()[0]
         self.assertEqual(rec["usage"]["source"], "antigravity")
         self.assertEqual(rec["done_claim"], "unknown")
+
+    def test_antigravity_recorded_usage_has_tokens_and_no_cost(self) -> None:
+        # agy 1.5.4 success output (owner run 2026-12-07)
+        observed = (
+            '{"conversation_id":"c-1","status":"SUCCESS","response":"done\\n","duration_seconds":3.54,"num_turns":1,'
+            '"usage":{"input_tokens":10480,"output_tokens":24,"thinking_tokens":22,"cache_read_tokens":0,'
+            '"total_tokens":10504}}'
+        )
+        usage, msg = run_replay.parse_agent_output(observed)
+        self.assertEqual(msg, "done\n")
+        self.assertEqual(usage, {
+            "source": "antigravity",
+            "total_cost_usd": None,  # agy reports no cost: unknown, never 0
+            "input_tokens": 10480,
+            "output_tokens": 24,
+            "cache_creation_input_tokens": None,
+            "cache_read_input_tokens": 0,
+            "thinking_tokens": 22,
+            "total_tokens": 10504,
+            "num_turns": 1,
+            "duration_ms": 3540,
+        })
+        self.assertIsNone(usage["total_cost_usd"])
 
     def test_final_message_is_bounded_to_4kb(self) -> None:
         text, cut = run_replay._bound_text("x" * 5000)

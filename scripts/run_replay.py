@@ -584,7 +584,8 @@ def parse_agent_output(stdout: str) -> tuple[dict[str, Any] | None, str | None]:
     Claude Code (`--output-format json`, or the last `result` event of stream-json): total_cost_usd, usage tokens,
     num_turns, duration_ms. Codex (`--json`): token usage summed over `turn.completed` events (provider-native
     semantics: Codex input_tokens include cached tokens; there is no cost). Antigravity (`agy --output-format json`):
-    JSON envelope with `status` and `response`/`conversation_id`. Anything absent stays null, never guessed.
+    JSON envelope with `status` and `response`/`conversation_id`; `usage` carries input/output/thinking/cache_read/total
+    tokens and no cost (agy 1.5.4), so `total_cost_usd` is null, never 0. Anything absent stays null, never guessed.
     """
     events = _json_events(stdout)
     results = [
@@ -651,9 +652,12 @@ def parse_agent_output(stdout: str) -> tuple[dict[str, Any] | None, str | None]:
                 usage_in,
                 "cache_read_input_tokens",
                 "cacheReadInputTokens",
+                "cache_read_tokens",
                 "cached_input_tokens",
                 "cachedInputTokens",
             ),
+            "thinking_tokens": _first_num(usage_in, "thinking_tokens", "thinkingTokens"),
+            "total_tokens": _first_num(usage_in, "total_tokens", "totalTokens"),
             "num_turns": _first_num(ev, "num_turns", "numTurns"),
             "duration_ms": dur_ms,
         }

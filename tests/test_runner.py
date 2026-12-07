@@ -91,6 +91,9 @@ if mode == "garbage":
     out = "I reviewed it and it looks fine!"
 if mode == "agy-denied":
     out = json.dumps({"status": "denied", "response": "", "structured_output": doc})
+if mode == "agy-denied-actions":  # recorded agy 1.5.4: exit 0, SUCCESS, empty response, a denied command
+    out = json.dumps({"conversation_id": "c1", "status": "SUCCESS", "response": "", "duration_seconds": 1.0,
+                      "num_turns": 1, "denied_actions": [{"action": "command", "display_name": "Bash"}]})
 if mode == "agy-ok":
     out = json.dumps({"status": "SUCCESS", "response": out, "structured_output": doc})
 if mode == "claude-ok":
@@ -217,6 +220,16 @@ class RunnerAcceptanceTests(RunnerRepoCase):
         self.assertEqual(doc["runner"]["outcome"], "denied")
         self.assertEqual(doc["verdict"], "INCONCLUSIVE")
         self.assertTrue(any("verifier runner denied" in r for r in doc["verdict_reasons"]), doc["verdict_reasons"])
+        self.assertEqual(self.check().returncode, 2)
+
+    def test_success_with_empty_response_and_denied_actions_is_inconclusive(self) -> None:
+        self.configure("agy-denied-actions", extract="agy-json")
+        self.gate()
+        proc = self.runner()
+        self.assertEqual(proc.returncode, 2, self.out_text(proc))
+        doc = self.verdict_doc()
+        self.assertEqual((doc["runner"]["exit"], doc["runner"]["status"], doc["runner"]["outcome"]), (0, "SUCCESS", "denied"))
+        self.assertEqual(doc["verdict"], "INCONCLUSIVE")
         self.assertEqual(self.check().returncode, 2)
 
     def test_recovered_denial_with_a_complete_document_is_not_inconclusive(self) -> None:
@@ -602,7 +615,7 @@ class ExtractorTests(unittest.TestCase):
         self.assertEqual(ext.outcome, "denied")
 
     # Envelope shapes below come from the vendor docs (antigravity.google/docs/cli/headless, read
-    # 2026-12-04) and the agy 1.5.4 release notes, NOT from recorded output: pending an owner run.
+    # 2026-12-04) and the agy 1.5.4 release notes; the recorded shapes are in the tests above.
     def test_agy_documented_envelopes(self) -> None:
         zero_usage = {"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "cache_read_tokens": 0, "total_tokens": 0}
         ok = {"conversation_id": "c1", "status": "SUCCESS", "response": json.dumps(self.DOC), "duration_seconds": 3.5,
@@ -633,6 +646,48 @@ class ExtractorTests(unittest.TestCase):
                 self.assertEqual(ext.denials, denials)
                 self.assertEqual(ext.findings_raw is not None, outcome in ("ok", "recovered"))
 
+    # Recorded output of agy 1.5.4 (owner run 2026-12-07); parts the report elided are filled with the
+    # documented shape (usage fields, json_schema).
+    AGY_USAGE = {"input_tokens": 10480, "output_tokens": 24, "thinking_tokens": 22, "cache_read_tokens": 0,
+                 "total_tokens": 10504}
+    AGY_DENIED = {"conversation_id": "c1", "status": "SUCCESS", "response": "", "duration_seconds": 3.5,
+                  "num_turns": 1, "usage": AGY_USAGE, "denied_actions": [{"action": "command", "display_name": "Bash"}]}
+    AGY_DENIED_STDERR = (
+        'warning: unrecognized --mode value "default" (valid: accept-edits, auto, plan)\n'
+        'jetski: no output produced \u2014 a tool required the "command" permission that headless mode cannot '
+        "prompt for, so it was auto-denied. Add an allow-rule under permissions.allow in settings.json "
+        "(e.g. command(<target>)). Alternatively, re-run with --dangerously-skip-permissions to auto-approve "
+        "all tools.\n"
+    ).encode("utf-8")
+    AGY_SCHEMA_ERROR = {
+        "status": "ERROR", "response": "", "num_turns": 1, "usage": AGY_USAGE, "finished_reason": "error",
+        "error": "INVALID_ARGUMENT (code 400): Unable to submit request because `finish` functionDeclaration "
+                 "`parameters.verifier.tier` schema didn't specify the schema type field ...",
+        "json_schema": {"type": "object"},
+    }
+
+    def test_agy_recorded_denial_is_never_a_success(self) -> None:
+        for err in (self.AGY_DENIED_STDERR, b""):  # the stdout list alone is enough
+            with self.subTest(stderr=bool(err)):
+                ext = self._x("agy-json", 0, self.AGY_DENIED, stderr=err)
+                self.assertEqual((ext.outcome, ext.status, ext.findings_raw), ("denied", "SUCCESS", None))
+        ext = self._x("agy-json", 0, {k: v for k, v in self.AGY_DENIED.items() if k != "denied_actions"},
+                      stderr=self.AGY_DENIED_STDERR)
+        self.assertEqual((ext.outcome, ext.findings_raw), ("denied", None))  # the stderr notice alone, too
+        self.assertEqual(self._x("agy-json", 0, {"status": "SUCCESS", "response": ""}, stderr=b"x was auto-denied").outcome,
+                         "denied")
+        self.assertIn(b"auto-denied", runner._AGY_DENIAL_WORDS)
+        # with a complete result the run recovered (D9); the verdict rules judge completeness
+        ext = self._x("agy-json", 0, dict(self.AGY_DENIED, structured_output=self.DOC))
+        self.assertEqual((ext.outcome, ext.denials), ("recovered", 1))
+
+    def test_agy_recorded_schema_rejection_is_an_error(self) -> None:
+        for code in (3, 0, 1):
+            with self.subTest(exit=code):
+                ext = self._x("agy-json", code, self.AGY_SCHEMA_ERROR)
+                self.assertEqual((ext.outcome, ext.findings_raw), ("error", None))
+        self.assertEqual(self._x("agy-json", 0, self.AGY_SCHEMA_ERROR).status, "ERROR")
+
     def test_shipped_antigravity_adapter_matches_the_documented_cli(self) -> None:
         adir = KIT_ROOT / "adapters" / "antigravity"
         cfg = json.loads((adir / "runner.json").read_text("utf-8"))
@@ -642,6 +697,7 @@ class ExtractorTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("--output-format") + 1], "json")
         self.assertEqual(argv[argv.index("--model") + 1], "{model}")  # the recorded model is what agy ran
         self.assertEqual(argv[argv.index("--effort") + 1], "{effort}")
+        self.assertEqual(argv[argv.index("--settings") + 1], "{settings}")  # the verifier's narrow allow-list
         self.assertIn("--disable-slash-commands", argv)  # a brief is never expanded as a slash command
         for forbidden in ("--dangerously-skip-permissions", "--print-timeout"):
             self.assertNotIn(forbidden, argv)  # vs owns the timeout and never auto-approves

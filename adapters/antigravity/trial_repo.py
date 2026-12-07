@@ -103,8 +103,17 @@ def write(root: Path, rel: str, text: str) -> None:
 
 
 def set_models(profile: Path, slug: str) -> None:
+    """Pin every tier to one slug. A slug that already ends in an effort (`...-medium`) carries it, and agy
+    rejects a different `--effort` next to it, so the tiers' own efforts are dropped (the runner follows the slug)."""
     text = profile.read_text(encoding="utf-8")
-    new, count = re.subn(r"(?m)^(  (?:light|standard|high): \{model: )[^,}]+", lambda m: m.group(1) + slug, text)
+    carries_effort = re.search(r"-(low|medium|high|xhigh|max)$", slug) is not None
+    pattern = r"(?m)^(  (?:light|standard|high): \{model: )[^,}]+(, effort: [^}]+)?\}"
+
+    def pin(match: "re.Match[str]") -> str:
+        effort = "" if carries_effort else (match.group(2) or "")
+        return f"{match.group(1)}{slug}{effort}}}"
+
+    new, count = re.subn(pattern, pin, text)
     if count != 3:
         raise SystemExit(f"trial_repo: expected 3 tiers in {profile}, found {count}")
     put(profile, new)

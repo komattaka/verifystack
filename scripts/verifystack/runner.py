@@ -17,13 +17,19 @@ when both define a tier differently it is a configuration error.
 
 Placeholders in ``argv``: ``{worktree}``, ``{schema}`` (path of the runner copy of the
 findings schema), ``{schema_json}`` (its content), ``{model}``, ``{effort}``, ``{prompt}``
-(the full brief text) and ``{last_message}`` (a file outside both trees the tool writes its
-last message to). An unknown placeholder is a configuration error.
+(the full brief text), ``{last_message}`` (a file outside both trees the tool writes its
+last message to) and ``{settings}`` (an inline JSON object with a narrow ``permissions.allow``
+list for the verifier, see ``verifier_settings``). An unknown placeholder is a configuration error.
+
+Two opt-in keys adapt a tool's quirks without touching the strict schema or the verdict rules:
+``"schema_dialect": "gemini"`` makes ``{schema}``/``{schema_json}`` the Gemini function-declaration
+subset derived by ``gemini_schema``, and ``"effort_from_slug": true`` makes ``{effort}`` follow
+an effort suffix of the model slug (see ``reconcile_effort``).
 
 The runner copy is the canonical findings schema without the annotation keywords vendor
 validators reject (``claude -p --json-schema`` fails on the draft 2020-12 ``$schema``). The
 canonical file is never changed, and the output is always validated against it by the kit's
-own validator.
+own validator; a transport schema only shapes what the model emits.
 
 Every way the run can go wrong ends INCONCLUSIVE, never PASS: a non-zero or unknown exit,
 a timeout, a refusal, a run stopped by a denied action, output no extractor can parse, or
@@ -55,8 +61,10 @@ from typing import Any, Dict, List, Optional, Tuple
 from . import KIT_VERSION, findings, jsonschema_lite, patchid, profiles, review, verdict
 
 EXTRACTORS = ("raw", "claude-json", "codex-last-message", "agy-json", "grok-json")
-RUNNER_KEYS = ("tool", "argv", "extract", "stdin", "model_family", "tiers", "timeout_seconds", "isolation")
-PLACEHOLDERS = ("worktree", "schema", "schema_json", "model", "effort", "prompt", "last_message")
+RUNNER_KEYS = ("tool", "argv", "extract", "stdin", "model_family", "tiers", "timeout_seconds", "isolation",
+               "schema_dialect", "effort_from_slug")
+SCHEMA_DIALECTS = ("json-schema", "gemini")
+PLACEHOLDERS = ("worktree", "schema", "schema_json", "model", "effort", "prompt", "last_message", "settings")
 DEFAULT_TIMEOUT = 1800
 _PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _STRIP_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY")
@@ -76,6 +84,8 @@ class RunnerConfig:
     tiers: Dict[str, Dict[str, str]] = field(default_factory=dict)
     timeout_seconds: int = DEFAULT_TIMEOUT
     isolation: str = "worktree"
+    schema_dialect: str = "json-schema"
+    effort_from_slug: bool = False
 
 
 def _err(message: str) -> verdict.ConfigError:
@@ -134,7 +144,13 @@ def parse_runner(raw: object) -> RunnerConfig:
     if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
         raise _err("timeout_seconds must be a positive integer")
     isolation = _non_empty_str(raw.get("isolation", "worktree"), "isolation")
-    return RunnerConfig(tool, list(argv), extract, stdin, family, tiers, timeout, isolation)
+    dialect = raw.get("schema_dialect", "json-schema")
+    if dialect not in SCHEMA_DIALECTS:
+        raise _err(f"schema_dialect must be one of {list(SCHEMA_DIALECTS)}")
+    from_slug = raw.get("effort_from_slug", False)
+    if not isinstance(from_slug, bool):
+        raise _err("effort_from_slug must be true or false")
+    return RunnerConfig(tool, list(argv), extract, stdin, family, tiers, timeout, isolation, dialect, from_slug)
 
 
 def load_runner(repo_root: Path) -> RunnerConfig:
@@ -213,6 +229,122 @@ def runner_schema(schema: Any, where: str = "#") -> Any:
     return out
 
 
+# --------------------------------------------------------------------------- transport schema (gemini)
+
+# What a Gemini function declaration (an OpenAPI subset) accepts. ``agy --json-schema`` turns the
+# schema into one, and the API rejects any other keyword or a node without ``type``.
+_GEMINI_KEEP = ("type", "description", "enum", "properties", "required", "items", "nullable", "minItems",
+                "maxItems", "minimum", "maximum", "minLength", "maxLength", "title", "format")
+
+
+def _gemini_type(node: Dict[str, Any], where: str) -> Tuple[str, bool]:
+    """The single ``type`` of a node and whether it is nullable; inferred when the node has none."""
+    nullable = False
+    declared = node.get("type")
+    if isinstance(declared, list):
+        names = [t for t in declared if t != "null"]
+        nullable = len(names) != len(declared)
+        if len(names) != 1 or not all(isinstance(t, str) for t in declared):
+            raise verdict.ConfigError(
+                f"the findings schema has the type list {declared!r} at {where}, which has no Gemini equivalent",
+                "use one type, optionally with null",
+            )
+        declared = names[0]
+    if isinstance(declared, str):
+        return declared, nullable
+    values = node["enum"] if isinstance(node.get("enum"), list) else None
+    if values:
+        if all(isinstance(v, str) for v in values):
+            return "string", nullable
+        if all(isinstance(v, bool) for v in values):
+            return "boolean", nullable
+        if all(isinstance(v, int) and not isinstance(v, bool) for v in values):
+            return "integer", nullable
+        if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in values):
+            return "number", nullable
+    elif "properties" in node:
+        return "object", nullable
+    elif "items" in node:
+        return "array", nullable
+    raise verdict.ConfigError(
+        f"the findings schema has a node at {where} whose type cannot be inferred",
+        "give every node of schemas/findings.schema.json an explicit type",
+    )
+
+
+def gemini_schema(schema: Any, where: str = "#") -> Any:
+    """A Gemini function-declaration-compatible copy of the findings schema (transport only).
+
+    Every node gets an explicit ``type`` (inferred from ``enum``/``const``), ``const`` becomes a
+    one-value ``enum``, a type list with ``null`` becomes ``type`` plus ``nullable: true``, and only
+    the keywords in ``_GEMINI_KEEP`` survive (``additionalProperties``, ``pattern``, ``$schema``
+    and the like are dropped; a dropped ``pattern`` is restated in the description so the model
+    still sees it). The strict schema is untouched and still validates the output: dropping a
+    keyword here can only let the model emit something the kit then rejects (fail closed).
+    Never mutates its input.
+    """
+    base = runner_schema(schema, where)  # rejects draft 2020-12-only keywords, drops $schema/$id
+    if not isinstance(base, dict):
+        return base
+    node = dict(base)
+    if "const" in node:
+        node["enum"] = [node["const"]]
+    type_name, nullable = _gemini_type(node, where)
+    node["type"] = type_name
+    if nullable:
+        node["nullable"] = True
+    if isinstance(node.get("pattern"), str):
+        note = f"Must match the regular expression {node['pattern']}"
+        node["description"] = f"{node['description']} {note}" if node.get("description") else note
+    out: Dict[str, Any] = {}
+    for key in _GEMINI_KEEP:
+        if key not in node:
+            continue
+        value = node[key]
+        if key == "properties" and isinstance(value, dict):
+            value = {name: gemini_schema(sub, f"{where}/properties/{name}") for name, sub in value.items()}
+        elif key == "items":
+            value = gemini_schema(value, f"{where}/items")
+        out[key] = value
+    return out
+
+
+_EFFORT_SUFFIX = re.compile(r"-(low|medium|high|xhigh|max)$")
+
+
+def reconcile_effort(model: Optional[str], effort: Optional[str]) -> Optional[str]:
+    """The effort to launch with when the model slug may already carry one (``gemini-4-neon-medium``).
+
+    A tool such as ``agy`` rejects ``--model <slug>-medium --effort high``. The slug wins: its suffix is
+    the effort, and a tier that asks for a different one is a configuration error, so a launch can
+    never carry a conflicting pair.
+    """
+    match = _EFFORT_SUFFIX.search(model or "")
+    if match is None:
+        return effort
+    if effort is not None and effort != match.group(1):
+        raise verdict.ConfigError(
+            f"model {model!r} already ends in the effort {match.group(1)!r}, but its tier asks for effort {effort!r}",
+            "drop effort from that tier of the profile (it follows the slug) or use a slug that matches",
+        )
+    return match.group(1)
+
+
+def verifier_settings(vs_cmd: str) -> str:
+    """Inline ``--settings`` JSON: narrow ``permissions.allow`` rules so a headless verifier can read and reproduce.
+
+    Headless runs cannot prompt, so every other command is denied automatically. The rules cover
+    only the vs commands of the brief, read-only git, and test or probe runs (``command(<target>)``
+    syntax). There is deliberately no ``--dangerously-skip-permissions``.
+    """
+    rules = [f"{vs_cmd} {sub}" for sub in ("patch-id", "diff", "gate", "decision active", "decision show")]
+    rules += ["git diff", "git status", "git log", "git show"]
+    for py in ("python3", "python"):
+        rules += [f"{py} -m unittest", f"{py} -m pytest"]
+    rules.append("python3 .verifystack-probe/")
+    return json.dumps({"permissions": {"allow": [f"command({r})" for r in rules]}}, separators=(",", ":"))
+
+
 # --------------------------------------------------------------------------- extractors
 
 
@@ -225,7 +357,7 @@ class Extraction:
     denials: int = 0
 
 
-_AGY_DENIAL_WORDS = (b"denied", b"refused", b"not permitted", b"not allowed", b"permission", b"approval")
+_AGY_DENIAL_WORDS = (b"denied", b"auto-denied", b"refused", b"not permitted", b"not allowed", b"permission", b"approval")
 
 
 def _json_object(raw: bytes) -> Optional[Dict[str, Any]]:
@@ -316,8 +448,9 @@ def extract(kind: str, exit_code: Optional[int], stdout: bytes, stderr: bytes, l
         listed = env.get("denied_actions")  # named by the agy 1.5.4 release notes, absent from the docs page
         if listed is not None and not isinstance(listed, list):
             return Extraction(None, "denied_actions", "denied", "denied_actions is not a list")
-        # soft-denied actions exit 0; the stderr notice wording is unverified (pending owner run), so
-        # any of these words counts as a denial: a missed notice would hide a lost probe.
+        # soft-denied actions exit 0 (agy 1.5.4, observed): stdout carries `denied_actions` and stderr says the
+        # tool "was auto-denied"; any of these words also counts as a denial, as a missed notice would hide a
+        # lost probe. SUCCESS with an empty response and a denial is therefore `denied`, never `ok`.
         soft_denied = bool(listed) or any(word in low_err for word in _AGY_DENIAL_WORDS)
         structured = env.get("structured_output")
         if not isinstance(structured, dict):
@@ -525,14 +658,20 @@ def launch(argv: List[str], cwd: Path, stdin: Optional[bytes], timeout: int) -> 
 # --------------------------------------------------------------------------- vs review --runner
 
 
+def _vs_command(wt: Path) -> str:
+    """The vs command the verifier is told to run: the worktree's installed copy, else the kit's."""
+    kit = findings.kit_dir()
+    vs_path = wt / VS_RELPATH
+    return "python3 " + (VS_RELPATH.as_posix() if vs_path.is_file() else (kit / "scripts" / "vs.py").resolve().as_posix())
+
+
 def _brief_text(
     root: Path, wt: Path, binding: patchid.Binding, cfg: verdict.VerdictConfig, tier: str, reasons: List[str],
     tm_text: Optional[str], tm_sha: Optional[str],
 ) -> Tuple[str, Dict[str, Any]]:
     """The brief plus the kit's verifier procedure, so the verifier needs no file outside its tree."""
     kit = findings.kit_dir()
-    vs_path = wt / VS_RELPATH
-    vs_cmd = "python3 " + (VS_RELPATH.as_posix() if vs_path.is_file() else (kit / "scripts" / "vs.py").resolve().as_posix())
+    vs_cmd = _vs_command(wt)
     evidence = review.evidence_paths(cfg, binding)
     text = review.render_brief(
         binding, evidence, tier, reasons, vs_cmd,
@@ -638,6 +777,10 @@ def run(
         spec = tiers.get(launch_tier) if tiers else None
         if tiers and spec is None:
             raise verdict.ConfigError(f"the profile tiers have no entry for tier {launch_tier!r}")
+        launch_model = spec.get("model") if spec else None
+        launch_effort = spec.get("effort") if spec else None
+        if rcfg.effort_from_slug and launch_model:
+            launch_effort = reconcile_effort(launch_model, launch_effort)  # never a conflicting model/effort pair
         tm_text, tm_sha = review.read_threat_model(cwd, threat_model)
         commit = binding.head if binding.scope == "range" else binding.base_sha
         if not commit:
@@ -658,7 +801,8 @@ def run(
         with DisposableWorktree(root, commit, binding.head_tree) as wt:
             brief, meta = _brief_text(root, wt.path, binding, cfg, required, reasons, tm_text, tm_sha)
             review.write_brief(root, binding, brief, meta)
-            schema_json = json.dumps(runner_schema(fschema), separators=(",", ":"))
+            transport = gemini_schema(fschema) if rcfg.schema_dialect == "gemini" else runner_schema(fschema)
+            schema_json = json.dumps(transport, separators=(",", ":"))
             schema_copy = wt.tmp / "findings.runner.schema.json"  # outside both trees
             schema_copy.write_text(schema_json + "\n", encoding="utf-8")
             last_message = wt.tmp / "last-message.json"
@@ -666,10 +810,11 @@ def run(
                 "worktree": str(wt.path),
                 "schema": str(schema_copy),
                 "schema_json": schema_json,
-                "model": spec.get("model") if spec else None,
-                "effort": spec.get("effort") if spec else None,
+                "model": launch_model,
+                "effort": launch_effort,
                 "prompt": brief,
                 "last_message": str(last_message),
+                "settings": verifier_settings(_vs_command(wt.path)),
             }
             argv = render_argv(rcfg.argv, values)
             before = tree_snapshot(root)
