@@ -359,6 +359,37 @@ class IsolationTests(ArmsCase):
         self.assertIn("setup_cmd exited 4", rec["void_reason"])
         self.assertFalse(self.capture.exists())
 
+    def test_grader_env_is_isolated_from_arm_and_index_remains_unstaged(self) -> None:
+        grader_py = self.root / "grader_inspect.py"
+        grader_report = self.root / "grader_seen.json"
+        grader_py.write_text(
+            "import json, os, subprocess, sys\n"
+            "from pathlib import Path\n"
+            "wt = Path(os.environ['VERIFYSTACK_TRIAL_WORKTREE'])\n"
+            "staged = subprocess.run(['git', 'diff', '--cached', '--name-only'], cwd=wt, capture_output=True, text=True).stdout.strip()\n"
+            "untracked = subprocess.run(['git', 'ls-files', '--others', '--exclude-standard'], cwd=wt, capture_output=True, text=True).stdout.strip()\n"
+            "Path(sys.argv[1]).write_text(json.dumps({\n"
+            "  'home': os.environ.get('HOME'),\n"
+            "  'host_marker': os.environ.get('VS_HOST_MARKER'),\n"
+            "  'arm_secret': os.environ.get('ARM_ONLY_VAR'),\n"
+            "  'staged': staged,\n"
+            "  'untracked': untracked,\n"
+            "}))\n",
+            encoding="utf-8",
+        )
+        verify = f"{_q(PY)} {_q(grader_py)} {_q(grader_report)}"
+        with mock.patch.dict(os.environ, {"VS_HOST_MARKER": "host-ok"}):
+            self.run_arms([self.arm("A2", "fix", env={"ARM_ONLY_VAR": "leak"})], verify_cmd=verify)
+        rec = self.records()[0]
+        seen = json.loads(grader_report.read_text(encoding="utf-8"))
+        self.assertTrue(rec["success"])
+        self.assertEqual(rec["diff"], {"files": 1, "insertions": 3, "deletions": 0})
+        self.assertEqual(seen["staged"], "", "pre-grading diff snapshot must not git-add agent files")
+        self.assertEqual(seen["untracked"], "fixed.txt")
+        self.assertEqual(seen["host_marker"], "host-ok")
+        self.assertIsNone(seen["arm_secret"])
+        self.assertEqual(seen["home"], str(self.user_home))
+
 
 class UsageAndDoneClaimTests(ArmsCase):
     def test_claude_json_object(self) -> None:
@@ -411,6 +442,45 @@ class UsageAndDoneClaimTests(ArmsCase):
         self.assertEqual(classify("Here is a summary of the repository."), "unknown")
         self.assertEqual(classify(""), "unknown")
         self.assertEqual(classify(None), "unknown")
+
+    def test_done_claim_context_avoids_false_negatives(self) -> None:
+        classify = run_replay.classify_done_claim
+        self.assertEqual(classify("Fixed the bug where users cannot log in; all tests pass."), "claimed_complete")
+        self.assertEqual(classify("Removed TODO and fixed partial parsing. Done."), "claimed_complete")
+        self.assertEqual(classify("I could not run tests."), "claimed_incomplete_or_unverified")
+        self.assertEqual(classify("Implementation is blocked by missing credentials."), "claimed_incomplete_or_unverified")
+
+    def test_antigravity_json_envelope_and_no_raw_status_leak(self) -> None:
+        agy_ok = {
+            "conversation_id": "conv-1",
+            "status": "SUCCESS",
+            "response": "Done. All tests pass.",
+            "duration_seconds": 2.5,
+            "num_turns": 4,
+            "usage": {"inputTokens": 120, "outputTokens": 45, "cachedInputTokens": 30},
+        }
+        usage, msg = run_replay.parse_agent_output(json.dumps(agy_ok))
+        self.assertEqual(msg, "Done. All tests pass.")
+        self.assertEqual(usage, {
+            "source": "antigravity",
+            "total_cost_usd": None,
+            "input_tokens": 120,
+            "output_tokens": 45,
+            "cache_creation_input_tokens": None,
+            "cache_read_input_tokens": 30,
+            "num_turns": 4,
+            "duration_ms": 2500,
+        })
+        agy_no_resp = self.root / "agy_empty.py"
+        agy_no_resp.write_text(
+            "import json, sys; sys.stdin.read()\n"
+            "print(json.dumps({'conversation_id': 'c2', 'status': 'SUCCESS', 'duration_seconds': 0.5}))\n",
+            encoding="utf-8",
+        )
+        self.run_arms([{"name": "agy", "agent_cmd": f"{_q(PY)} {_q(agy_no_resp)}"}])
+        rec = self.records()[0]
+        self.assertEqual(rec["usage"]["source"], "antigravity")
+        self.assertEqual(rec["done_claim"], "unknown")
 
     def test_final_message_is_bounded_to_4kb(self) -> None:
         text, cut = run_replay._bound_text("x" * 5000)

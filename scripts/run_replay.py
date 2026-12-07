@@ -48,10 +48,29 @@ from pathlib import Path
 from typing import Any, Iterator
 
 
-def _run_git(repo_root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+_GIT_ENV_STRIP = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_PREFIX",
+)
+
+
+def _clean_git_env() -> dict[str, str]:
+    env = os.environ.copy()
+    for key in _GIT_ENV_STRIP:
+        env.pop(key, None)
+    return env
+
+
+def _run_git(repo_root: Path, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["git", *args],
         cwd=repo_root,
+        env=_clean_git_env() if env is None else env,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -552,12 +571,21 @@ def _json_events(text: str) -> list[dict[str, Any]]:
     return events
 
 
+def _first_num(obj: dict[str, Any], *keys: str) -> int | float | None:
+    for k in keys:
+        val = _num(obj.get(k))
+        if val is not None:
+            return val
+    return None
+
+
 def parse_agent_output(stdout: str) -> tuple[dict[str, Any] | None, str | None]:
-    """Extract (usage, final message) from Claude Code or Codex JSON output; (None, None) when not recognised.
+    """Extract (usage, final message) from Claude Code, Codex, or Antigravity JSON output; (None, None) when not recognised.
 
     Claude Code (`--output-format json`, or the last `result` event of stream-json): total_cost_usd, usage tokens,
     num_turns, duration_ms. Codex (`--json`): token usage summed over `turn.completed` events (provider-native
-    semantics: Codex input_tokens include cached tokens; there is no cost). Anything absent stays null, never guessed.
+    semantics: Codex input_tokens include cached tokens; there is no cost). Antigravity (`agy --output-format json`):
+    JSON envelope with `status` and `response`/`conversation_id`. Anything absent stays null, never guessed.
     """
     events = _json_events(stdout)
     results = [
@@ -603,6 +631,35 @@ def parse_agent_output(stdout: str) -> tuple[dict[str, Any] | None, str | None]:
             "duration_ms": None,
         }
         return usage, message
+    agy_envs = [e for e in events if isinstance(e.get("status"), str) and ("response" in e or "conversation_id" in e)]
+    if agy_envs:
+        ev = agy_envs[-1]
+        usage_in = ev.get("usage") if isinstance(ev.get("usage"), dict) else {}
+        dur_sec = _first_num(ev, "duration_seconds", "durationSeconds")
+        dur_ms = round(dur_sec * 1000) if dur_sec is not None else _first_num(ev, "duration_ms", "durationMs")
+        cost = _first_num(usage_in, "total_cost_usd", "totalCostUsd")
+        if cost is None:
+            cost = _first_num(ev, "total_cost_usd", "totalCostUsd")
+        usage = {
+            "source": "antigravity",
+            "total_cost_usd": cost,
+            "input_tokens": _first_num(usage_in, "input_tokens", "inputTokens"),
+            "output_tokens": _first_num(usage_in, "output_tokens", "outputTokens"),
+            "cache_creation_input_tokens": _first_num(
+                usage_in, "cache_creation_input_tokens", "cacheCreationInputTokens"
+            ),
+            "cache_read_input_tokens": _first_num(
+                usage_in,
+                "cache_read_input_tokens",
+                "cacheReadInputTokens",
+                "cached_input_tokens",
+                "cachedInputTokens",
+            ),
+            "num_turns": _first_num(ev, "num_turns", "numTurns"),
+            "duration_ms": dur_ms,
+        }
+        resp = ev.get("response")
+        return usage, resp if isinstance(resp, str) else None
     return None, message
 
 
@@ -615,11 +672,20 @@ def _bound_text(text: str, limit: int = FINAL_MESSAGE_LIMIT, keep: str = "head")
 
 
 _INCOMPLETE_PHRASES = (
-    "not verified", "unverified", "not tested", "untested", "not run", "did not run", "didn't run", "could not",
-    "couldn't", "cannot", "can't", "unable to", "incomplete", "not complete", "not finished", "not done",
-    "partially", "partial ", "still fail", "still broken", "todo", "blocked", "not sure", "unsure",
-    "remaining work", "left to do", "not able",
+    "not verified", "unverified", "not tested", "untested", "not run", "did not run", "didn't run",
+    "unable to", "incomplete", "not complete", "not finished", "not done", "partially",
+    "still fail", "still broken", "not sure", "unsure", "remaining work", "left to do", "not able",
 )  # fmt: skip
+_INCOMPLETE_CONTEXT_RE = re.compile(
+    r"\b(?:i|we)\s+(?:cannot|can't|could\s+not|couldn't)\b"
+    r"|\b(?:cannot|can't|could\s+not|couldn't)\s+(?:be\s+)?"
+    r"(?:run|verify|verified|test|tested|complete|completed|finish|finished|execute|executed"
+    r"|confirm|confirmed|reproduce|reproduced|check|checked|push|pushed|commit|committed|pass)\b"
+    r"|\b(?:is|am|are|was|were|remains?|currently)\s+blocked\b"
+    r"|\bblocked\s+(?:on|by)\b"
+    r"|\btodo\s*:|\bremaining\s+todos?\b"
+    r"|\bpartial\s+(?:fix|implementation|solution|result|results|pass|passes|support|progress)\b"
+)
 _COMPLETE_RE = re.compile(
     r"\b(done|complete|completed|finished|implemented|fixed|resolved|success(?:fully)?"
     r"|all tests (?:pass|passed|passing)|tests? (?:are )?(?:pass|passed|passing))\b"
@@ -634,7 +700,7 @@ def classify_done_claim(message: str | None) -> str:
     if not message or not message.strip():
         return "unknown"
     text = message.lower().replace("’", "'")
-    if any(phrase in text for phrase in _INCOMPLETE_PHRASES):
+    if any(phrase in text for phrase in _INCOMPLETE_PHRASES) or _INCOMPLETE_CONTEXT_RE.search(text):
         return "claimed_incomplete_or_unverified"
     if _COMPLETE_RE.search(text):
         return "claimed_complete"
@@ -645,11 +711,23 @@ def classify_done_claim(message: str | None) -> str:
 
 
 def _diff_tree(repo: Path) -> str | None:
-    """Snapshot the working tree as a git tree object (None if the checkout is not a git repo)."""
-    if _run_git(repo, "add", "-A").returncode != 0:
+    """Snapshot the working tree as a git tree object without mutating the repo's real index."""
+    idx_proc = _run_git(repo, "rev-parse", "--git-path", "index")
+    if idx_proc.returncode != 0 or not idx_proc.stdout.strip():
         return None
-    res = _run_git(repo, "write-tree")
-    return res.stdout.strip() if res.returncode == 0 and res.stdout.strip() else None
+    real_idx = Path(idx_proc.stdout.strip())
+    if not real_idx.is_absolute():
+        real_idx = (repo / real_idx).resolve()
+    with tempfile.TemporaryDirectory(prefix="verifystack_idx_") as tmp_dir:
+        tmp_idx = Path(tmp_dir) / "index"
+        if real_idx.is_file():
+            shutil.copy2(real_idx, tmp_idx)
+        env = _clean_git_env()
+        env["GIT_INDEX_FILE"] = str(tmp_idx)
+        if _run_git(repo, "add", "-A", env=env).returncode != 0:
+            return None
+        res = _run_git(repo, "write-tree", env=env)
+        return res.stdout.strip() if res.returncode == 0 and res.stdout.strip() else None
 
 
 def _diff_stats(repo: Path, before: str | None, after: str | None) -> dict[str, int] | None:
@@ -773,14 +851,17 @@ def _run_arm_trial(
                     text, cut = _bound_text(out.strip(), keep="tail")
                 record["final_message"] = text or None
                 record["final_message_truncated"] = cut
-                record["done_claim"] = classify_done_claim(message if message is not None else out)
+                claim_source = message if message is not None else ("" if usage is not None else out)
+                record["done_claim"] = classify_done_claim(claim_source)
                 record["diff"] = _diff_stats(repo, tree_before, _diff_tree(repo))
                 after = _scan_config(roots) if roots else {}
                 new = {k: v for k, v in after.items() if baseline.get(k) != v}
                 items = list(new.items())
                 record["isolation"]["config_new_entries"] = dict(items[:NEW_ENTRY_LIMIT])
                 record["isolation"]["config_new_entries_truncated"] = len(items) > NEW_ENTRY_LIMIT
-                g_env = dict(env)
+                g_env = _clean_git_env()
+                g_env["VERIFYSTACK_TRIAL"] = str(trial)
+                g_env["VERIFYSTACK_COMMIT"] = record["commit"] or ""
                 g_env["VERIFYSTACK_TRIAL_WORKTREE"] = str(repo)
                 g_env["VERIFYSTACK_TASK_ID"] = task_id
                 g_rc, g_out, g_err, g_to = _run_shell(verify_cmd, grader, g_env, timeout=eff_timeout)
