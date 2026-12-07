@@ -15,5 +15,5 @@
   "schema_dialect": "gemini",
   "effort_from_slug": true,
   "timeout_seconds": 1800,
-  "isolation": "worktree"
+  "isolation": "clone"
 }

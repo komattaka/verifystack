@@ -16,11 +16,12 @@ import sys
 import unittest
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from unittest import mock
 
 TESTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TESTS))
 
-from test_verdict import CATS, KIT_ROOT, RepoCase, _finding  # noqa: E402
+from test_verdict import CATS, KIT_ROOT, VS, RepoCase, _finding  # noqa: E402
 
 sys.path.insert(0, str(KIT_ROOT / "scripts"))
 sys.path.insert(0, str(KIT_ROOT / "adapters"))
@@ -147,7 +148,7 @@ class RunnerRepoCase(RepoCase):
     def configure(self, mode: str, extract: str = "raw", extra_argv: Optional[List[str]] = None,
                   stdin: str = "brief", tiers: bool = True, timeout: int = 600, commit: bool = True,
                   enforce_at: Optional[str] = None, storage: Optional[str] = None,
-                  model_family: Optional[str] = "fam-v") -> None:
+                  model_family: Optional[str] = "fam-v", isolation: Optional[str] = None) -> None:
         cfg: Dict[str, Any] = {
             "tool": "fake",
             "argv": ["python", str(self.fake), mode] + (extra_argv or []) + ["--model={model}"],
@@ -157,6 +158,8 @@ class RunnerRepoCase(RepoCase):
         }
         if model_family is not None:
             cfg["model_family"] = model_family
+        if isolation is not None:
+            cfg["isolation"] = isolation
         if tiers:
             cfg["tiers"] = {t: {"model": f"fake-{t}", "effort": "low"} for t in ("light", "standard", "high")}
         else:
@@ -414,6 +417,185 @@ class RunnerAcceptanceTests(RunnerRepoCase):
         self.assertIn("runner.stdout", self.out_text(chk))
 
 
+def _repo_state(git: Any) -> Dict[str, str]:
+    """What a disposable checkout must never change in the author repository."""
+    return {
+        "worktrees": str(len([l for l in git("worktree", "list", "--porcelain").splitlines() if l.startswith("worktree ")])),
+        "refs": git("for-each-ref"),
+        "head": git("rev-parse", "HEAD"),
+        "objects": git("count-objects", "-v"),
+        "config": git("config", "--local", "--list"),
+    }
+
+
+class CloneIsolationTests(RunnerRepoCase):
+    """`isolation: clone`: a standalone clone at the bound state, the author repository untouched."""
+
+    def clone_git(self, path: Path, *args: str) -> str:
+        proc = subprocess.run(["git", *args], cwd=str(path), env=self.env, capture_output=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+        return proc.stdout.decode("utf-8", "replace").strip()
+
+    def stage_index_only_change(self) -> None:
+        self.write("src/rate.py", b"def rate(x):\n    return round(x, 3)\n")
+        self.write("src/new_staged.py", b"y = 2\n")
+        self.git("add", "src/rate.py", "src/new_staged.py")
+        self.write("src/rate.py", b"def rate(x):\n    return 'unstaged edit'\n")  # worktree differs from the index
+        self.write("src/untracked.py", b"z = 3\n")
+
+    def binding(self, staged: bool) -> Any:
+        b, _ = patchid.compute(self.repo, staged=staged, base=None if staged else "main")
+        return b
+
+    def test_clone_equals_the_bound_state_for_a_staged_index_only_tree(self) -> None:
+        self.stage_index_only_change()
+        b = self.binding(staged=True)
+        index_tree = self.git("write-tree")
+        self.assertEqual(b.head_tree, index_tree)
+        # the staged blob is reachable from no ref
+        self.assertNotEqual(self.git("rev-parse", ":src/rate.py"), self.git("rev-parse", "HEAD:src/rate.py"))
+        with runner.DisposableClone(self.repo, b.base_sha, b.head_tree) as wt:
+            self.assertEqual(wt.path, wt.tmp / "wt")
+            self.assertEqual(self.clone_git(wt.path, "rev-parse", "HEAD"), b.base_sha)
+            self.assertEqual(self.clone_git(wt.path, "write-tree"), b.head_tree)
+            self.assertEqual(self.clone_git(wt.path, "remote"), "")
+            self.assertFalse((wt.path / ".git" / "objects" / "info" / "alternates").exists())
+            self.assertTrue((wt.path / ".git").is_dir(), "a standalone git directory, not a gitfile")
+            self.assertEqual((wt.path / "src" / "rate.py").read_bytes(), b"def rate(x):\n    return round(x, 3)\n")
+            self.assertTrue((wt.path / "src" / "new_staged.py").is_file())
+            self.assertFalse((wt.path / "src" / "untracked.py").exists())
+            # files equal the index: only the staged change against HEAD, nothing unstaged or untracked
+            self.assertEqual(self.clone_git(wt.path, "status", "--porcelain", "--untracked-files=all"),
+                             "A  src/new_staged.py\nM  src/rate.py")
+            self.assertEqual(self.clone_git(wt.path, "fsck", "--no-dangling"), "")
+            tmp = wt.tmp
+        self.assertFalse(tmp.exists(), "close removes the whole temp dir")
+
+    def test_clone_equals_the_bound_range_state(self) -> None:
+        b = self.binding(staged=False)
+        with runner.DisposableClone(self.repo, b.head, b.head_tree) as wt:
+            self.assertEqual(self.clone_git(wt.path, "rev-parse", "HEAD"), b.head)
+            self.assertEqual(self.clone_git(wt.path, "write-tree"), b.head_tree)
+            self.assertEqual(self.clone_git(wt.path, "remote"), "")
+            # the base the brief names (`--base <sha>`) resolves inside the clone
+            self.assertEqual(self.clone_git(wt.path, "cat-file", "-t", b.base_sha), "commit")
+
+    def test_author_repository_is_unchanged(self) -> None:
+        self.stage_index_only_change()
+        b = self.binding(staged=True)  # computing the binding writes its objects: take the state after it
+        before = _repo_state(self.git)
+        digest = _tree_digest(self.repo)
+        with runner.DisposableClone(self.repo, b.base_sha, b.head_tree):
+            pass
+        self.assertEqual(_repo_state(self.git), before)
+        self.assertEqual(_tree_digest(self.repo), digest)
+        self.assertEqual(runner.tree_snapshot(self.repo), runner.tree_snapshot(self.repo))
+
+    def test_author_repository_is_unchanged_when_the_clone_is_written_to(self) -> None:
+        b = self.binding(staged=False)
+        before = _repo_state(self.git)
+        with runner.DisposableClone(self.repo, b.head, b.head_tree) as wt:
+            (wt.path / "src" / "rate.py").write_bytes(b"tampered\n")
+            self.clone_git(wt.path, "add", "-A")
+            self.clone_git(wt.path, "commit", "-q", "-m", "inside the clone")
+            self.clone_git(wt.path, "branch", "inside-the-clone")
+        self.assertEqual(_repo_state(self.git), before)
+
+    def test_patch_id_inside_the_clone_equals_the_author_value(self) -> None:
+        self.stage_index_only_change()
+        author_staged = self.patch_id("--staged")
+        b = self.binding(staged=True)
+        author_range = self.patch_id("--base", b.base_sha)
+        with runner.DisposableClone(self.repo, b.base_sha, b.head_tree) as wt:
+            proc = subprocess.run([sys.executable, str(VS), "patch-id", "--json", "--staged"], cwd=str(wt.path),
+                                  env=self.env, capture_output=True)
+            self.assertEqual(proc.returncode, 0, self.out_text(proc))
+            self.assertEqual(json.loads(proc.stdout)["patch_id"], author_staged)
+        rb = self.binding(staged=False)
+        with runner.DisposableClone(self.repo, rb.head, rb.head_tree) as wt:
+            proc = subprocess.run([sys.executable, str(VS), "patch-id", "--json", "--base", rb.base_sha],
+                                  cwd=str(wt.path), env=self.env, capture_output=True)
+            self.assertEqual(proc.returncode, 0, self.out_text(proc))
+            self.assertEqual(json.loads(proc.stdout)["patch_id"], self.patch_id("--base", rb.base_sha))
+        self.assertNotEqual(author_staged, author_range)
+
+    def test_a_repository_that_borrows_objects_gives_a_self_contained_clone(self) -> None:
+        shared = self.root / "shared"
+        subprocess.run(["git", "clone", "-q", "--shared", str(self.repo), str(shared)], env=self.env, check=True,
+                       capture_output=True)
+        self.assertTrue((shared / ".git" / "objects" / "info" / "alternates").is_file())
+        head = self.clone_git(shared, "rev-parse", "HEAD")
+        tree = self.clone_git(shared, "rev-parse", "HEAD^{tree}")
+        with runner.DisposableClone(shared, head, tree) as wt:
+            self.assertFalse((wt.path / ".git" / "objects" / "info" / "alternates").exists())
+            self.assertEqual(self.clone_git(wt.path, "fsck", "--no-dangling"), "")
+            self.assertEqual(self.clone_git(wt.path, "write-tree"), tree)
+
+    def test_a_missing_commit_is_a_config_error_and_leaves_no_temp_dir(self) -> None:
+        b = self.binding(staged=False)
+        created: List[Path] = []
+        real = runner.tempfile.mkdtemp
+
+        def spy(*a: Any, **k: Any) -> str:
+            path = real(*a, **k)
+            created.append(Path(path))
+            return path
+
+        with mock.patch.object(runner.tempfile, "mkdtemp", spy):
+            with self.assertRaises(verdict.ConfigError):
+                runner.DisposableClone(self.repo, "0" * 40, b.head_tree)
+        self.assertEqual(len(created), 1)
+        self.assertFalse(created[0].exists())
+
+    def test_runner_end_to_end_in_a_clone(self) -> None:
+        self.configure("ok", isolation="clone")
+        self.gate()
+        before = _repo_state(self.git)
+        proc = self.runner()
+        self.assertEqual(proc.returncode, 0, self.out_text(proc))
+        self.assertIn("disposable clone", self.out_text(proc))
+        doc = self.verdict_doc()
+        self.assertEqual(doc["verdict"], "PASS", doc["verdict_reasons"])
+        self.assertEqual(doc["verifier"]["attested_by"], "vs")
+        self.assertEqual(doc["verifier"]["isolation"], "clone")
+        self.assertEqual(self.check().returncode, 0)
+        after = _repo_state(self.git)
+        self.assertEqual({k: v for k, v in after.items() if k != "objects"},
+                         {k: v for k, v in before.items() if k != "objects"})
+        self.assertEqual(len(self.worktrees()), 1)
+
+    def test_runner_end_to_end_staged_scope_in_a_clone(self) -> None:
+        self.configure("ok", isolation="clone")
+        self.write("src/rate.py", b"def rate(x):\n    return round(x, 3)\n")
+        self.git("add", "src/rate.py")
+        self.gate("--staged")
+        proc = self.runner("--staged")
+        self.assertEqual(proc.returncode, 0, self.out_text(proc))
+        doc = self.verdict_doc(self.patch_id("--staged"))
+        self.assertEqual((doc["scope"], doc["verdict"]), ("staged", "PASS"), doc["verdict_reasons"])
+        self.assertEqual(doc["verifier"]["isolation"], "clone")
+        self.assertEqual(len(self.worktrees()), 1)
+
+    def test_a_verifier_writing_in_the_clone_leaves_the_author_tree_byte_identical(self) -> None:
+        self.configure("write", isolation="clone")
+        self.gate()
+        before = _tree_digest(self.repo)
+        head = self.git("rev-parse", "HEAD")
+        proc = self.runner()
+        self.assertEqual(proc.returncode, 0, self.out_text(proc))
+        self.assertEqual(_tree_digest(self.repo), before)
+        self.assertEqual(self.git("rev-parse", "HEAD"), head)
+        self.assertEqual(self.git("status", "--porcelain", "--untracked-files=all"), "")
+        self.assertEqual(len(self.worktrees()), 1)
+
+    def test_a_verifier_writing_the_author_tree_is_still_inconclusive_in_a_clone(self) -> None:
+        self.configure("tamper", extra_argv=[str(self.repo)], isolation="clone")
+        self.gate()
+        proc = self.runner()
+        self.assertEqual(proc.returncode, 2, self.out_text(proc))
+        self.assertEqual(self.verdict_doc()["runner"]["status"], "author-tree-changed")
+
+
 class RunnerConfigTests(RunnerRepoCase):
     def test_missing_runner_is_a_config_error(self) -> None:
         self.gate()
@@ -440,11 +622,24 @@ class RunnerConfigTests(RunnerRepoCase):
             dict(good, tiers={"high": {"effort": "low"}}),
             dict(good, timeout_seconds=0),
             dict(good, timeout_seconds=True),
+            dict(good, isolation="container"),
+            dict(good, isolation="sandbox+clone"),
+            dict(good, isolation="+worktree"),
+            dict(good, isolation=" "),
         ]
         for raw in bad:
             with self.subTest(raw=raw):
                 with self.assertRaises(verdict.ConfigError):
                     runner.parse_runner(raw)
+
+    def test_isolation_accepts_the_kinds_and_label_suffixes(self) -> None:
+        good = {"tool": "t", "argv": ["x"], "extract": "raw"}
+        self.assertEqual(runner.parse_runner(good).isolation, "worktree")  # the default
+        for value, kind in (("worktree", "worktree"), ("clone", "clone"), ("clone+sandbox", "clone"),
+                            ("worktree+tools-allowlist+tests", "worktree")):
+            with self.subTest(value):
+                cfg = runner.parse_runner(dict(good, isolation=value))
+                self.assertEqual((cfg.isolation, runner.isolation_kind(cfg.isolation)), (value, kind))
 
     def test_placeholder_without_value_is_a_config_error(self) -> None:
         with self.assertRaises(verdict.ConfigError):
@@ -456,6 +651,14 @@ class RunnerConfigTests(RunnerRepoCase):
             with self.subTest(tool):
                 cfg = runner.parse_runner(json.loads((KIT_ROOT / "adapters" / tool / "runner.json").read_text("utf-8")))
                 self.assertEqual(cfg.tool, tool)
+
+    def test_antigravity_uses_clone_isolation_and_the_others_keep_the_worktree(self) -> None:
+        kinds = {}
+        for tool in ("claude-code", "codex", "grok-build", "antigravity"):
+            cfg = runner.parse_runner(json.loads((KIT_ROOT / "adapters" / tool / "runner.json").read_text("utf-8")))
+            kinds[tool] = runner.isolation_kind(cfg.isolation)
+        self.assertEqual(kinds, {"claude-code": "worktree", "codex": "worktree", "grok-build": "worktree",
+                                 "antigravity": "clone"})
 
 
 class RunnerSchemaTests(RunnerRepoCase):

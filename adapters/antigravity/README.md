@@ -28,12 +28,15 @@ Three opt-in keys of `runner.json` make the transport work with agy:
 - `--settings {settings}`: the runner passes an inline `permissions.allow` list so the headless verifier
   can work (headless mode cannot prompt, every other command is auto-denied): `command(<vs> patch-id)`,
   `diff`, `gate`, `decision active|show`, `git diff|status|log|show`, `python3|python -m unittest|pytest`
-  and `python3 .verifystack-probe/`, plus `read_file(<runner temp dir>)` (and its resolved form) so the verifier can read the worktree and the schema copy outside the agy workspace. The argv is a list and no shell is involved (`runner.launch`), so the JSON
+  and `python3 .verifystack-probe/`, plus `read_file(<runner temp dir>)` (and its resolved form) so the verifier can read the schema copy, which lives in the runner temp dir outside the clone (the agy workspace). The argv is a list and no shell is involved (`runner.launch`), so the JSON
   needs no extra quoting on Windows; `--settings` also accepts a file path (help), unused so far.
   `--dangerously-skip-permissions` is never passed.
 
 There is no read-only mode in the argv; the verifier may run tests and probes, and the disposable
-worktree is the only write isolation (R3). The model slugs in `.verifystack/profile.yaml` must be ones
+checkout is the only write isolation (R3). `runner.json` sets `"isolation": "clone"`: the verifier runs in a
+standalone `git clone --no-hardlinks` (bound tree checked out, no `origin`, no alternates), not in a linked
+worktree, because under the admin-enforced agy sandbox a linked worktree's git directory is outside the
+workspace and git fails there. The author repository is only read. The model slugs in `.verifystack/profile.yaml` must be ones
 `agy models` lists, and a slug's effort suffix must match its tier's `effort`.
 
 **Subagent**: `tools` allowlist (`read_file`, `run_command` for `vs diff`),
@@ -75,6 +78,7 @@ recorded output of `vs review --runner` and plain `agy -p` calls on the owner's 
 | Hook exit codes | undocumented | docs |
 | Agent definitions `.agents/agents/<name>.md`; frontmatter `name description tools model mainAgent subagent commandExecutionPolicy`; `model` is `inherit`, `flash` or `pro`; tools `read_file`, `run_command` | verified | docs, binary |
 | Skills directory `.agents/skills/<name>/SKILL.md` | verified | docs, binary |
+| Admin-enforced sandbox (`sandbox_mode_enabled: true`, `outside_workspace_file_access_policy: ALWAYS_ASK`): a linked worktree's git dir is outside the workspace, so the verifier gets `not a git repository` and is denied; the adapter uses clone isolation (`"isolation": "clone"`) | verified | owner run 2026-12-07 |
 | Orchestrator planner check is never the verifier | by design (D8) | design |
 | `--sandbox` as a read-only isolation | not used; pending owner run | help |
 

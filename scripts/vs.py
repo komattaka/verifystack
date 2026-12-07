@@ -72,7 +72,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_review = sub.add_parser("review", help="--prepare: write the brief; --runner: launch the headless verifier (attested_by vs)")
     mode = p_review.add_mutually_exclusive_group(required=True)
     mode.add_argument("--prepare", action="store_true", help="write .verifystack/run/<patch-id>/brief.md")
-    mode.add_argument("--runner", action="store_true", help="run gates.json verdict.runner in a disposable worktree, then record")
+    mode.add_argument("--runner", action="store_true", help="run gates.json verdict.runner in a disposable worktree (or clone), then record")
     p_review.add_argument("--threat-model", default=None, metavar="FILE", help="bind a threat model (sha256 in the verdict)")
     p_review.add_argument("--tier", default=None, choices=("light", "standard", "high"), help="--runner: verifier tier (default: required)")
     _add_author(p_review, required=False)

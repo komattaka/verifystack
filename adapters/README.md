@@ -6,7 +6,7 @@ privileged: every tool gets the same file set, shaped as that tool requires.
 
 | File | Purpose |
 |---|---|
-| `<tool>/runner.json` | the `verdict.runner` object for `.verifystack/gates.json`; `vs review --runner` launches it in a disposable worktree and records `attested_by: vs` |
+| `<tool>/runner.json` | the `verdict.runner` object for `.verifystack/gates.json`; `vs review --runner` launches it in a disposable worktree (or, with `"isolation": "clone"`, a disposable standalone clone) and records `attested_by: vs` |
 | `<tool>/agents/verifystack-verifier.*` | the only role the kit defines (D8): an in-session verifier, recorded as `attested_by: self` |
 | `<tool>/hooks.json` (Claude Code: `settings.hooks.json`) | end-of-turn reminder via `stop_hook.py`; non-blocking by default (D7) |
 | `stop_hook.py` | one script for every tool: runs `vs status --json`, prints the reminder in the tool's shape |
@@ -30,6 +30,14 @@ probes, so it executes arbitrary code inside the disposable worktree. What holds
 worktree plus a before/after snapshot of the author repository (tracked and untracked
 files, `.verifystack/run/` and `verdicts/`, local branches, git config, hooks). Not
 covered: writes outside the repository, other ignored files, the network.
+
+`runner.json` `isolation` starts with the checkout kind, `worktree` (default) or `clone`, and may
+continue with `+label` words (`worktree+tools-allowlist`); any other kind is a configuration error.
+A linked worktree keeps its git directory under the author repository, which a tool sandbox confined
+to the workspace cannot reach (`not a git repository`). `clone` gives that verifier a standalone
+repository instead (`git clone --no-hardlinks`, the bound tree's objects copied in, no `origin`, no
+alternates, hooks off) while leaving the author repository untouched: no worktree registration, ref or
+object is written there. The Antigravity adapter uses it.
 
 **`model_family`** in each `runner.json` is the family the verifier CLI runs (`claude`,
 `gpt`, `grok`, `gemini`). With `cross_family` required, an attested verdict uses this

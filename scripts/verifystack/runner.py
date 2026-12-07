@@ -1,7 +1,7 @@
 """`vs review --runner`: the independent headless verifier (design v0.5 §2, §3.3 R1-R3, S5).
 
 The core launches the configured verifier process itself, in a disposable detached
-worktree at the bound code state, hands it the brief (never diff text, never an author
+checkout (a linked worktree, or with ``"isolation": "clone"`` a standalone clone) at the bound code state, hands it the brief (never diff text, never an author
 summary), and reads its output with a fail-closed extractor. Only this path may record
 ``attested_by: vs``: the author context never relays the findings.
 
@@ -15,7 +15,13 @@ The model and effort per tier come from the profile (``.verifystack/profile.yaml
 A legacy ``tiers`` object in ``verdict.runner`` is honoured only without an installed profile;
 when both define a tier differently it is a configuration error.
 
-Placeholders in ``argv``: ``{worktree}``, ``{schema}`` (path of the runner copy of the
+``isolation`` is ``worktree`` (the default) or ``clone``, optionally followed by ``+label`` words that
+only describe the tool's own restrictions (``worktree+tools-allowlist``); any other kind is a configuration
+error. A linked worktree keeps its git directory inside the author repository, which a tool sandbox that
+confines the verifier to the workspace cannot reach (``not a git repository``): ``clone`` gives the verifier a
+self-contained repository with no remote and no alternates instead (see ``DisposableClone``).
+
+Placeholders in ``argv``: ``{worktree}`` (the disposable checkout, whichever kind), ``{schema}`` (path of the runner copy of the
 findings schema), ``{schema_json}`` (its content), ``{model}``, ``{effort}``, ``{prompt}``
 (the full brief text), ``{last_message}`` (a file outside both trees the tool writes its
 last message to) and ``{settings}`` (an inline JSON object with a narrow ``permissions.allow``
@@ -38,7 +44,7 @@ from (the run finished with success and a structured findings document) is recor
 outcome ``recovered`` with its count; it does not void the run by itself, because the
 verdict rules still require that document to be schema-valid, bound to the patch-id and
 complete (every diff path, all five categories). Design §9 D9. Honest limit (R3, D14): the
-isolation is the disposable worktree plus a before/after snapshot of the author repository
+isolation is the disposable worktree or clone plus a before/after snapshot of the author repository
 (see ``tree_snapshot`` for exactly what it covers); the core cannot stop a non-sandboxed
 verifier from running arbitrary code, writing outside the repository or using the network.
 Every run writes ``run/<patch-id>/runner.json``, whose sha256 the verdict carries (D12).
@@ -51,6 +57,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -64,6 +71,7 @@ EXTRACTORS = ("raw", "claude-json", "codex-last-message", "agy-json", "grok-json
 RUNNER_KEYS = ("tool", "argv", "extract", "stdin", "model_family", "tiers", "timeout_seconds", "isolation",
                "schema_dialect", "effort_from_slug")
 SCHEMA_DIALECTS = ("json-schema", "gemini")
+ISOLATION_KINDS = ("worktree", "clone")
 PLACEHOLDERS = ("worktree", "schema", "schema_json", "model", "effort", "prompt", "last_message", "settings")
 DEFAULT_TIMEOUT = 1800
 _PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
@@ -99,6 +107,11 @@ def _non_empty_str(value: object, key: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise _err(f"{key} must be a non-empty string")
     return value.strip()
+
+
+def isolation_kind(isolation: str) -> str:
+    """The checkout kind of an ``isolation`` value: its first ``+``-separated word."""
+    return isolation.split("+", 1)[0].strip()
 
 
 def parse_runner(raw: object) -> RunnerConfig:
@@ -144,6 +157,11 @@ def parse_runner(raw: object) -> RunnerConfig:
     if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
         raise _err("timeout_seconds must be a positive integer")
     isolation = _non_empty_str(raw.get("isolation", "worktree"), "isolation")
+    if isolation_kind(isolation) not in ISOLATION_KINDS:
+        raise _err(
+            f"isolation must start with one of {list(ISOLATION_KINDS)} (optionally followed by +label words, "
+            f"e.g. worktree+tools-allowlist), got {isolation!r}"
+        )
     dialect = raw.get("schema_dialect", "json-schema")
     if dialect not in SCHEMA_DIALECTS:
         raise _err(f"schema_dialect must be one of {list(SCHEMA_DIALECTS)}")
@@ -578,6 +596,23 @@ def tree_snapshot(root: Path) -> str:
     return _sha(b"\n".join(parts))
 
 
+def _rmtree(path: Path) -> List[str]:
+    """Remove ``path``; read-only files (Windows git objects) are made writable first. Returns warnings."""
+    failures: List[str] = []
+    if not path.exists():
+        return failures
+
+    def _fix(func: Any, target: str, _exc: BaseException) -> None:
+        try:
+            os.chmod(target, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
+            func(target)
+        except OSError as exc:
+            failures.append(f"cannot remove {target}: {exc}")
+
+    shutil.rmtree(str(path), onexc=_fix)
+    return failures[:3] + (["... and more"] if len(failures) > 3 else [])
+
+
 class DisposableWorktree:
     """A detached worktree at ``commit`` whose files and index equal ``tree``. Hooks never run."""
 
@@ -615,7 +650,7 @@ class DisposableWorktree:
                     + proc.stderr.decode("utf-8", "replace").strip()
                 )
             self.added = False
-        shutil.rmtree(str(self.tmp), ignore_errors=True)
+        warnings.extend(_rmtree(self.tmp))
         return warnings
 
     def __enter__(self) -> "DisposableWorktree":
@@ -624,6 +659,85 @@ class DisposableWorktree:
     def __exit__(self, *exc: object) -> None:
         for w in self.close():
             sys.stderr.write(f"vs review --runner: warning: {w}\n")
+
+
+class DisposableClone:
+    """A standalone clone at ``commit`` whose files and index equal ``tree``. Hooks never run.
+
+    Same interface as ``DisposableWorktree`` (``tmp``, ``path``, ``close``), but the repository is
+    self-contained: its git directory lives inside ``path``, it has no ``origin`` and no alternates.
+    A tool sandbox that confines the verifier to the workspace (the Antigravity admin policy) cannot
+    read a linked worktree's git directory under the author repository, so ``git`` fails there with
+    ``not a git repository``; in a clone it works. The author repository is only read: no ref, no
+    worktree registration and no object is written to it. The bound tree may be an index tree no ref
+    reaches, so its objects are copied over with ``rev-list --objects | pack-objects | unpack-objects``
+    (only those the clone lacks) instead of being fetched by a ref.
+    """
+
+    def __init__(self, root: Path, commit: str, tree: str) -> None:
+        self.root = root
+        self.tmp = Path(tempfile.mkdtemp(prefix="verifystack-runner-"))
+        self.path = self.tmp / "wt"
+        self.nohooks = self.tmp / "nohooks"
+        self.nohooks.mkdir()
+        try:
+            self._build(commit, tree)
+        except BaseException:
+            self.close()
+            raise
+
+    def _step(self, cwd: Path, what: str, *args: str, stdin: bytes = b"") -> bytes:
+        env = patchid._real_env()
+        for key in _STRIP_ENV:
+            env.pop(key, None)
+        proc = patchid._run(["git", "-c", f"core.hooksPath={self.nohooks.as_posix()}", *args], cwd, env, stdin)
+        if proc.returncode != 0:
+            raise verdict.ConfigError(
+                f"cannot create the disposable clone ({what}): " + proc.stderr.decode("utf-8", "replace").strip()
+            )
+        return proc.stdout
+
+    def _build(self, commit: str, tree: str) -> None:
+        # --template=<empty dir>: no hook or other template file from the user's git config reaches the clone
+        self._step(self.root, "git clone", "clone", "--no-hardlinks", "--no-checkout", "--quiet",
+                   f"--template={self.nohooks.as_posix()}", str(self.root), str(self.path))
+        have = self._step(self.path, "git for-each-ref", "for-each-ref", "--format=%(objectname)",
+                          "refs/heads", "refs/remotes").decode("utf-8", "replace").split()
+        wanted = "".join(f"{x}\n" for x in (commit, tree)) + "".join(f"^{x}\n" for x in have)
+        listing = self._step(self.root, "git rev-list", "rev-list", "--objects", "--stdin", stdin=wanted.encode("ascii"))
+        pack = self._step(self.root, "git pack-objects", "pack-objects", "--stdout", "-q", stdin=listing)
+        self._step(self.path, "git unpack-objects", "unpack-objects", "-q", stdin=pack)
+        alternates = self.path / ".git" / "objects" / "info" / "alternates"
+        if alternates.exists():  # an author repo that borrows objects: make the clone self-contained
+            self._step(self.path, "git repack", "repack", "-a", "-d", "-q")
+            alternates.unlink()
+        self._step(self.path, "git remote remove", "remote", "remove", "origin")
+        self._step(self.path, "git update-ref", "update-ref", "--no-deref", "HEAD", commit)
+        self._step(self.path, "git read-tree", "read-tree", "--reset", "-u", tree)
+        head = self._step(self.path, "git rev-parse", "rev-parse", "HEAD").decode("ascii").strip()
+        written = self._step(self.path, "git write-tree", "write-tree").decode("ascii").strip()
+        if head != commit or written != tree or alternates.exists():
+            raise verdict.ConfigError(
+                f"the disposable clone does not match the bound state (HEAD {head}, tree {written})"
+            )
+
+    def close(self) -> List[str]:
+        """Remove our own temp dir (the clone lives in it). Returns warnings."""
+        return _rmtree(self.tmp)
+
+    def __enter__(self) -> "DisposableClone":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        for w in self.close():
+            sys.stderr.write(f"vs review --runner: warning: {w}\n")
+
+
+def open_isolated(kind: str, root: Path, commit: str, tree: str) -> "DisposableWorktree | DisposableClone":
+    """The disposable checkout for ``isolation`` kind (``worktree`` or ``clone``)."""
+    if kind == "clone":
+        return DisposableClone(root, commit, tree)
+    return DisposableWorktree(root, commit, tree)
 
 
 # --------------------------------------------------------------------------- process
@@ -678,7 +792,7 @@ def _vs_command(wt: Path) -> str:
 
 def _brief_text(
     root: Path, wt: Path, binding: patchid.Binding, cfg: verdict.VerdictConfig, tier: str, reasons: List[str],
-    tm_text: Optional[str], tm_sha: Optional[str],
+    tm_text: Optional[str], tm_sha: Optional[str], kind: str = "worktree",
 ) -> Tuple[str, Dict[str, Any]]:
     """The brief plus the kit's verifier procedure, so the verifier needs no file outside its tree."""
     kit = findings.kit_dir()
@@ -692,7 +806,7 @@ def _brief_text(
     procedure = (kit / "templates" / "verifier-brief.md").read_text(encoding="utf-8")
     text += "\n---\n\n" + procedure.strip() + "\n"
     text += (
-        "\nYou run in a disposable worktree launched by `vs review --runner`: run the project's tests and"
+        f"\nYou run in a disposable {kind} launched by `vs review --runner`: run the project's tests and"
         " your probes here (nothing reaches the author's tree). Write probe files only under"
         " `.verifystack-probe/` and run each with one plain command (step 4); run `vs gate` before you"
         " write any, since they make the tree dirty. Never edit the changed files.\n"
@@ -809,8 +923,9 @@ def run(
     rdir = verdict.run_dir(root, binding.patch_id)
     stored = rdir / "findings.json"
     try:
-        with DisposableWorktree(root, commit, binding.head_tree) as wt:
-            brief, meta = _brief_text(root, wt.path, binding, cfg, required, reasons, tm_text, tm_sha)
+        with open_isolated(isolation_kind(rcfg.isolation), root, commit, binding.head_tree) as wt:
+            brief, meta = _brief_text(root, wt.path, binding, cfg, required, reasons, tm_text, tm_sha,
+                                      isolation_kind(rcfg.isolation))
             review.write_brief(root, binding, brief, meta)
             transport = gemini_schema(fschema) if rcfg.schema_dialect == "gemini" else runner_schema(fschema)
             schema_json = json.dumps(transport, separators=(",", ":"))
@@ -829,7 +944,8 @@ def run(
             }
             argv = render_argv(rcfg.argv, values)
             before = tree_snapshot(root)
-            print(f"vs review --runner: launching {rcfg.tool} ({rcfg.extract}) in a disposable worktree, tier {launch_tier}")
+            print(f"vs review --runner: launching {rcfg.tool} ({rcfg.extract}) in a disposable "
+                  f"{isolation_kind(rcfg.isolation)}, tier {launch_tier}")
             result = launch(argv, wt.path, brief.encode("utf-8") if rcfg.stdin == "brief" else None, rcfg.timeout_seconds)
             after = tree_snapshot(root)
             try:

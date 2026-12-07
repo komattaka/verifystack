@@ -47,10 +47,10 @@ portable core  vs.py: gate / patch-id / review / verdict     (保証。stdlib Py
 
 ## 5. 独立性
 
-- 検証者は diff を**自分で導出**し、`vs review --runner` が起動する別プロセス(headless CLI)として、使い捨て worktree で動く。出力の検証はコアだけが行い、作者のコンテキストは中継しない。
+- 検証者は diff を**自分で導出**し、`vs review --runner` が起動する別プロセス(headless CLI)として、使い捨て worktree(または独立 clone)で動く。出力の検証はコアだけが行い、作者のコンテキストは中継しない。
 - セッション内サブエージェントは利便性のための経路で、`attested_by: self`(自己申告)として記録する。high tier では INCONCLUSIVE。
 - ツール内蔵の自己チェック(planner が executor を見る等)は検証者として数えない。
-- 隔離は「使い捨て worktree + 作者リポジトリの前後スナップショット」で、書き込み不能なレビューアではない(リポジトリ外・ネットワークは対象外)。
+- 隔離は「使い捨て worktree(または clone)+ 作者リポジトリの前後スナップショット」で、書き込み不能なレビューアではない(リポジトリ外・ネットワークは対象外)。
 
 ## 6. Tier とエスカレーション
 

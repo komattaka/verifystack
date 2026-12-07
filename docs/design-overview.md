@@ -47,10 +47,10 @@ portable core  vs.py: gate / patch-id / review / verdict      (guarantee; stdlib
 
 ## 5. Independence
 
-- The verifier derives the diff itself and runs as a separate headless process launched by `vs review --runner`, in a disposable worktree. Only the core handles its output; the author context does not relay it.
+- The verifier derives the diff itself and runs as a separate headless process launched by `vs review --runner`, in a disposable worktree (or standalone clone). Only the core handles its output; the author context does not relay it.
 - An in-session subagent is a convenience path, recorded as `attested_by: self`; at the high tier it is INCONCLUSIVE.
 - A tool's internal self-check (for example a planner reviewing its executor) never counts as the verifier.
-- Isolation is the disposable worktree plus a before/after snapshot of the author repository, not a writeless reviewer (writes outside the repository and the network are not covered).
+- Isolation is the disposable worktree (or clone) plus a before/after snapshot of the author repository, not a writeless reviewer (writes outside the repository and the network are not covered).
 
 ## 6. Tiers and escalation
 
