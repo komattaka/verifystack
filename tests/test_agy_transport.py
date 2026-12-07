@@ -178,38 +178,29 @@ class AdapterConfigTests(unittest.TestCase):
 
 
 class VerifierSettingsTests(unittest.TestCase):
-    VS = "python3 .verifystack/scripts/vs.py"
+    PREFIXES = ["git", "python3", "python", "py", "ls", "cat", "head", "tail", "wc", "grep", "find", "diff"]
 
-    def allow(self, vs_cmd: Optional[str] = None) -> List[str]:
-        raw = runner.verifier_settings(vs_cmd or self.VS)
+    def allow(self) -> List[str]:
+        raw = runner.verifier_settings()
         self.assertNotIn("\n", raw)
         data = json.loads(raw)
         self.assertEqual(list(data), ["permissions"])
         self.assertEqual(list(data["permissions"]), ["allow"])
         return data["permissions"]["allow"]
 
-    def test_narrow_command_rules_only(self) -> None:
+    def test_allow_by_tool_prefix(self) -> None:
         allow = self.allow()
+        self.assertEqual(allow, [f"command({p})" for p in self.PREFIXES])
         for rule in allow:
-            self.assertTrue(rule.startswith("command(") and rule.endswith(")"), rule)
-            for bad in ("*", ";", "&", "|", "$(", "`", "sh ", "bash", "rm ", "curl", "--dangerously"):
+            for bad in ("unsandboxed", "--dangerously", "*", ";", "&", "|", "$("):
                 self.assertNotIn(bad, rule)
-        for needed in (f"command({self.VS} patch-id)", f"command({self.VS} diff)", "command(git diff)",
-                       "command(git status)", "command(git log)", "command(git show)",
-                       "command(python3 -m unittest)", "command(python -m unittest)"):
-            self.assertIn(needed, allow)
-        self.assertNotIn("command(git)", allow)  # never a bare tool
-
-    def test_quoting_survives_a_path_with_spaces_and_quotes(self) -> None:
-        vs = 'python3 "/tmp/my kit/scripts/vs.py"'
-        allow = self.allow(vs)
-        self.assertIn(f"command({vs} diff)", allow)  # JSON-escaped by json.dumps, one argv element, no shell
+        self.assertNotIn("read_file", allow)  # no bare read_file
 
     def test_read_rule_for_the_temp_dir_only(self) -> None:
         import tempfile
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
-            raw = runner.verifier_settings(self.VS, [tmp])
+            raw = runner.verifier_settings([tmp])
             allow = json.loads(raw)["permissions"]["allow"]
             self.assertIn(f"read_file({tmp})", allow)
             self.assertIn(f"read_file({tmp.resolve()})", allow)
@@ -217,10 +208,10 @@ class VerifierSettingsTests(unittest.TestCase):
             self.assertTrue(all(r.startswith("read_file(") and r.endswith(")") and "*" not in r for r in reads), reads)
             self.assertNotIn("read_file", allow)  # never a bare tool
             self.assertNotIn(str(KIT_ROOT), raw)  # no rule for the author repo
-        self.assertFalse([r for r in self.allow() if r.startswith("read_file")])  # none without read_dirs
+        self.assertFalse([r for r in self.allow() if r.startswith(("read_file", "unsandboxed"))])  # none without read_dirs
 
     def test_placeholder_substitution_does_not_rescan_the_json(self) -> None:
-        raw = runner.verifier_settings(self.VS)
+        raw = runner.verifier_settings()
         out = runner.render_argv(["agy", "--settings", "{settings}"], {"settings": raw})
         self.assertEqual(out[2], raw)
 

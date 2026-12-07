@@ -348,22 +348,36 @@ def reconcile_effort(model: Optional[str], effort: Optional[str]) -> Optional[st
     return match.group(1)
 
 
-def verifier_settings(vs_cmd: str, read_dirs: Sequence[Path] = ()) -> str:
-    """Inline ``--settings`` JSON: narrow ``permissions.allow`` rules so a headless verifier can read and reproduce.
+VERIFIER_TOOL_PREFIXES = (
+    "git", "python3", "python", "py",
+    "ls", "cat", "head", "tail", "wc", "grep", "find", "diff",
+)
 
-    Headless runs cannot prompt, so every other command is denied automatically. The rules cover
-    only the vs commands of the brief, read-only git, and test or probe runs (``command(<target>)``
-    syntax). There is deliberately no ``--dangerously-skip-permissions``.
+
+def verifier_settings(read_dirs: Sequence[Path] = ()) -> str:
+    """Inline ``--settings`` JSON: ``permissions.allow`` rules so a headless verifier can read and reproduce.
+
+    Headless runs cannot prompt, so every command without a rule is denied automatically. Commands are
+    allowed by tool prefix (``command(<target>)`` prefix-matches, owner run 2026-12-07: ``command(git status)``
+    matched ``git status --short``), not by exact command: an exact list kept tripping on harmless read-only
+    commands such as ``git ls-files``. There is deliberately no ``--dangerously-skip-permissions`` and never an
+    ``unsandboxed(...)`` rule.
+
+    The command list is NOT the security boundary. The boundary is, in order:
+
+    1. the disposable clone (no remote, no alternates);
+    2. the tool's own sandbox, where present (the admin-enforced agy sandbox);
+    3. the before/after snapshot of the author repository, which voids the review on any tamper.
+
+    Threat note: without an enforced sandbox, ``python3`` lets the verifier run arbitrary code as the user,
+    the same as the other adapters' verifiers. Writes to the author repository are detected and void the
+    review; writes elsewhere on disk are not prevented by vs.
 
     ``read_dirs`` are directories outside the agy workspace that the verifier must read (the runner temp
     dir): each becomes ``read_file(<dir>)``, a prefix rule (owner run 2026-12-07: ``<dir>/**`` does not
     match, a bare ``read_file`` allows everything and is never used). Reads inside the cwd need no rule.
     """
-    rules = [f"{vs_cmd} {sub}" for sub in ("patch-id", "diff", "gate", "decision active", "decision show")]
-    rules += ["git diff", "git status", "git log", "git show"]
-    for py in ("python3", "python"):
-        rules += [f"{py} -m unittest", f"{py} -m pytest"]
-    rules.append("python3 .verifystack-probe/")
+    rules = list(VERIFIER_TOOL_PREFIXES)
     allow = [f"command({r})" for r in rules]
     seen: List[str] = []
     for d in read_dirs:
@@ -808,8 +822,8 @@ def _brief_text(
     text += (
         f"\nYou run in a disposable {kind} launched by `vs review --runner`: run the project's tests and"
         " your probes here (nothing reaches the author's tree). Write probe files only under"
-        " `.verifystack-probe/` and run each with one plain command (step 4); run `vs gate` before you"
-        " write any, since they make the tree dirty. Never edit the changed files.\n"
+        " `.verifystack-probe/` and run each with one plain command (step 4); run `vs gate --full` (a valid gate needs `--fast` or `--full`; add the scope flags of the `vs diff`"
+        " command) before you write any, since they make the tree dirty. Never edit the changed files.\n"
     )
     return text, review.brief_meta(binding, tier, reasons, evidence, tm_sha)
 
@@ -940,7 +954,7 @@ def run(
                 "effort": launch_effort,
                 "prompt": brief,
                 "last_message": str(last_message),
-                "settings": verifier_settings(_vs_command(wt.path), [wt.tmp]),
+                "settings": verifier_settings([wt.tmp]),
             }
             argv = render_argv(rcfg.argv, values)
             before = tree_snapshot(root)

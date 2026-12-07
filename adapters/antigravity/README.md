@@ -26,10 +26,16 @@ Three opt-in keys of `runner.json` make the transport work with agy:
   with a different `--effort`, so the runner passes the slug's own effort, and a tier that asks for another
   one is a configuration error (exit 3) before anything is launched. A tier may omit `effort` then.
 - `--settings {settings}`: the runner passes an inline `permissions.allow` list so the headless verifier
-  can work (headless mode cannot prompt, every other command is auto-denied): `command(<vs> patch-id)`,
-  `diff`, `gate`, `decision active|show`, `git diff|status|log|show`, `python3|python -m unittest|pytest`
-  and `python3 .verifystack-probe/`, plus `read_file(<runner temp dir>)` (and its resolved form) so the verifier can read the schema copy, which lives in the runner temp dir outside the clone (the agy workspace). The argv is a list and no shell is involved (`runner.launch`), so the JSON
+  can work (headless mode cannot prompt, a command without a rule is auto-denied). Commands are allowed by
+  tool prefix, not by exact command: `command(git)`, `command(python3)`, `command(python)`, `command(py)`,
+  `command(ls)`, `command(cat)`, `command(head)`, `command(tail)`, `command(wc)`, `command(grep)`,
+  `command(find)`, `command(diff)`, plus `read_file(<runner temp dir>)` (and its resolved form) so the verifier can read the schema copy, which lives in the runner temp dir outside the clone (the agy workspace). No `unsandboxed(...)` rule and no bare `read_file` is ever emitted. The argv is a list and no shell is involved (`runner.launch`), so the JSON
   needs no extra quoting on Windows; `--settings` also accepts a file path (help), unused so far.
+  **The command list is not the security boundary.** The boundary is (1) the disposable clone, with no remote
+  and no alternates, (2) the tool's own sandbox, where present, and (3) the before/after snapshot of the author
+  repository, which voids the review on tamper. Threat note: without an enforced sandbox, `python3` lets the
+  verifier run arbitrary code as the user, the same as the other adapters' verifiers; writes to the author repo
+  are detected and void the review; writes elsewhere on disk are not prevented by vs.
   `--dangerously-skip-permissions` is never passed.
 
 There is no read-only mode in the argv; the verifier may run tests and probes, and the disposable
@@ -68,6 +74,8 @@ recorded output of `vs review --runner` and plain `agy -p` calls on the owner's 
 | `status` values `SUCCESS ERROR CANCELED INTERRUPTED INVALID WAITING RUNNING`; only `SUCCESS` accepted | verified (docs) | docs |
 | Headless mode cannot prompt: a tool needing a permission is auto-denied, the run exits 0 with `status: SUCCESS`, an empty `response` and stdout `denied_actions: [{"action":"command","display_name":"Bash"}]`; stderr says `jetski: no output produced — a tool required the "command" permission that headless mode cannot prompt for, so it was auto-denied. Add an allow-rule under permissions.allow in settings.json (e.g. command(<target>))`; the extractor reads that as `denied` (INCONCLUSIVE) | verified | owner run |
 | `--settings '{"permissions":{"allow":["command(git status)"]}}'` pre-approves a command in a headless run (SUCCESS); the rule syntax is `command(<target>)` | verified | owner run |
+| Exact-command allow-list trips on unlisted read-only commands (`git ls-files` was auto-denied, verdict INCONCLUSIVE); prefix-by-tool list adopted | verified | owner run 2026-12-07 |
+| Clone isolation: vs commands (`patch-id`, `diff`, `decision active`, unittest) work under the admin sandbox | verified | owner run 2026-12-07 |
 | What `command(<target>)` matches beyond an exact command: arguments after the target (`git status --short` under `command(git status)` appears to match), a partial-token prefix such as `command(python3 .verifystack-probe/)`, and chained shapes (`;`, `&&`, `|`) | pending owner run | owner run |
 | `--settings` as a file path instead of an inline JSON string (help says both work) | pending owner run | help |
 | The allow-listed commands run unprompted on a real review (at least the first three ran, owner run 2026-12-07); whether a whole review completes with the temp-dir read rule | pending owner run | owner run |

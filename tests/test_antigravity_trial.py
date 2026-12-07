@@ -143,8 +143,9 @@ class TrialRepoTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("--model") + 1], "my-model-slug")
         self.assertEqual(argv[argv.index("--effort") + 1], "medium")  # two files exceed verdict.small: the standard tier
         allow = json.loads(argv[argv.index("--settings") + 1])["permissions"]["allow"]
-        self.assertIn("command(git diff)", allow)
-        self.assertTrue(any(rule.endswith(" patch-id)") and ".verifystack/scripts/vs.py" in rule for rule in allow), allow)
+        self.assertIn("command(git)", allow)
+        self.assertIn("command(python3)", allow)
+        self.assertFalse([r for r in allow if r.startswith("unsandboxed")], allow)
         reads = [r for r in allow if r.startswith("read_file(")]
         self.assertTrue(reads, allow)  # the runner temp dir, outside the agy workspace
         self.assertNotIn("read_file", allow)  # never a bare tool
