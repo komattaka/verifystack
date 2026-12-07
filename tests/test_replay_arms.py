@@ -372,6 +372,7 @@ class IsolationTests(ArmsCase):
             "  'home': os.environ.get('HOME'),\n"
             "  'host_marker': os.environ.get('VS_HOST_MARKER'),\n"
             "  'arm_secret': os.environ.get('ARM_ONLY_VAR'),\n"
+            "  'arm_name': os.environ.get('VERIFYSTACK_ARM'),\n"
             "  'staged': staged,\n"
             "  'untracked': untracked,\n"
             "}))\n",
@@ -388,6 +389,7 @@ class IsolationTests(ArmsCase):
         self.assertEqual(seen["untracked"], "fixed.txt")
         self.assertEqual(seen["host_marker"], "host-ok")
         self.assertIsNone(seen["arm_secret"])
+        self.assertEqual(seen["arm_name"], "A2")
         self.assertEqual(seen["home"], str(self.user_home))
 
 

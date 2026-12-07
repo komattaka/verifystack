@@ -9,7 +9,9 @@ mechanically via `--verify-cmd`, and computes `pass@1` and `pass^k`.
 Grader isolation (design v0.5 §3.8): with `--grader-dir` and `--task`, the agent under
 test receives ONLY the task text on stdin. The grader (verify command, expected outputs,
 thresholds) lives outside the repository, runs after the agent exits with
-`cwd=<grader-dir>`, and finds the trial checkout in `VERIFYSTACK_TRIAL_WORKTREE`. The run
+`cwd=<grader-dir>`, and finds the trial checkout in `VERIFYSTACK_TRIAL_WORKTREE` (also set:
+`VERIFYSTACK_TRIAL`, `VERIFYSTACK_COMMIT`, `VERIFYSTACK_TASK_ID`, and `VERIFYSTACK_ARM` = the arm
+name; the arm's own env is not passed to the grader). The run
 is refused (fail closed) when the grader directory is inside the repository or shares its
 git directory, or when any grader file's blob already exists in the repository's object
 database (a grader that was ever committed). Honest limit: a tool without read sandboxing
@@ -864,6 +866,7 @@ def _run_arm_trial(
                 g_env["VERIFYSTACK_COMMIT"] = record["commit"] or ""
                 g_env["VERIFYSTACK_TRIAL_WORKTREE"] = str(repo)
                 g_env["VERIFYSTACK_TASK_ID"] = task_id
+                g_env["VERIFYSTACK_ARM"] = str(arm["name"])
                 g_rc, g_out, g_err, g_to = _run_shell(verify_cmd, grader, g_env, timeout=eff_timeout)
                 tail = (g_err or g_out).strip().splitlines()
                 record["grader"] = {

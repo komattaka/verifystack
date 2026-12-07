@@ -37,7 +37,7 @@ Fill 2–3 scenarios grounded in this repository's real failure modes. Each task
 ## 3. Graders (store OUTSIDE the repository; never commit them)
 Keep the grader directory outside every repository the agent can read (`--grader-dir`). `run_replay.py` refuses a grader inside the repo or one whose file blobs exist in the object database. Per scenario, record in the grader directory (not here):
 
-- the verify command run after the agent exits (`cwd=<grader-dir>`; the trial checkout is in `VERIFYSTACK_TRIAL_WORKTREE`);
+- the verify command run after the agent exits (`cwd=<grader-dir>`; the trial checkout is in `VERIFYSTACK_TRIAL_WORKTREE`; the arm name is in `VERIFYSTACK_ARM`);
 - expected outputs and the pass rule, for example CONFIRMED recall on seeded defects, false-CONFIRMED rate on benign controls, INCONCLUSIVE rate, hidden regression tests, ladder adherence `k/N`;
 - the thresholds for ADOPT / PRUNE / REVERT.
 
