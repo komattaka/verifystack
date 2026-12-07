@@ -82,9 +82,22 @@ class TrialRepoTests(unittest.TestCase):
             self.assertTrue((repo / rel).exists(), rel)
         bindir = self.tmp / "bin"
         bindir.mkdir()
-        agy = bindir / "agy"
-        agy.write_text(FAKE_AGY, encoding="utf-8")
-        agy.chmod(0o755)
+        if os.name == "nt":
+            # Windows cmd.exe truncates multi-line {prompt} argv tokens on a .cmd shim; invoke python directly.
+            agy = self.tmp / "fake_agy.py"
+            agy.write_text(FAKE_AGY, encoding="utf-8")
+            gates_path = repo / ".verifystack" / "gates.json"
+            gates_doc = json.loads(gates_path.read_text(encoding="utf-8"))
+            gates_doc["verdict"]["runner"]["argv"] = [sys.executable, str(agy), *gates_doc["verdict"]["runner"]["argv"][1:]]
+            gates_path.write_text(json.dumps(gates_doc, indent=2) + "\n", encoding="utf-8")
+            self.git(repo, "reset", "-q", "HEAD", "--", "calc", "tests")
+            self.git(repo, "add", ".verifystack/gates.json")
+            self.git(repo, "commit", "--amend", "--no-edit", "-q")
+            self.git(repo, "add", "calc", "tests")
+        else:
+            agy = bindir / "agy"
+            agy.write_text(FAKE_AGY, encoding="utf-8")
+            agy.chmod(0o755)
         log = self.tmp / "argv.json"
         env = dict(os.environ, PATH=str(bindir) + os.pathsep + os.environ["PATH"], AGY_ARGV_LOG=str(log))
         vs = [sys.executable, str(repo / ".verifystack" / "scripts" / "vs.py")]

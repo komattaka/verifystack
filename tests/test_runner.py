@@ -756,6 +756,27 @@ class NextCommandsTests(unittest.TestCase):
         self.assertIn("review --runner --base main --author-tool", text)
         self.assertIn("verdict record --from", text)
 
+    def test_launch_resolves_pathext_command_on_path(self) -> None:
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bindir = Path(tmp)
+            if os.name == "nt":
+                py_target = bindir / "shim_target.py"
+                py_target.write_text("import sys; sys.stdout.write(sys.argv[1] + ':' + sys.stdin.read())\n", encoding="utf-8")
+                shim = bindir / "mycli.cmd"
+                shim.write_text(f'@"{sys.executable}" "%~dp0shim_target.py" %*\r\n', encoding="utf-8")
+            else:
+                shim = bindir / "mycli"
+                shim.write_text(f"#!{sys.executable}\nimport sys\nsys.stdout.write(sys.argv[1] + ':' + sys.stdin.read())\n", encoding="utf-8")
+                shim.chmod(0o755)
+            with mock.patch.dict(os.environ, {"PATH": str(bindir) + os.pathsep + os.environ.get("PATH", "")}):
+                res = runner.launch(["mycli", "ok"], bindir, b"hello", 30)
+            self.assertEqual(res.start_error, "")
+            self.assertEqual(res.exit_code, 0)
+            self.assertEqual(res.stdout.decode("utf-8").strip(), "ok:hello")
+
 
 if __name__ == "__main__":
     unittest.main()

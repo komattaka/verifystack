@@ -500,9 +500,11 @@ def launch(argv: List[str], cwd: Path, stdin: Optional[bytes], timeout: int) -> 
     for key in _STRIP_ENV:
         env.pop(key, None)
     env["VERIFYSTACK_RUNNER"] = "1"
+    resolved_exe = shutil.which(argv[0], path=env.get("PATH"))
+    launch_argv = [resolved_exe, *argv[1:]] if resolved_exe else list(argv)
     try:
         proc = subprocess.Popen(
-            argv,
+            launch_argv,
             cwd=str(cwd),
             env=env,
             stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,

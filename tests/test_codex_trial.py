@@ -73,12 +73,27 @@ class CodexTrialRepoTests(unittest.TestCase):
     def git(self, repo: Path, *args: str) -> str:
         return subprocess.run(["git", *args], cwd=str(repo), capture_output=True, check=True).stdout.decode("utf-8")
 
-    def fake_env(self) -> dict:
+    def fake_env(self, repo: Path | None = None) -> dict:
         bindir = self.tmp / "bin"
         bindir.mkdir(exist_ok=True)
-        codex = bindir / "codex"
-        codex.write_text(FAKE_CODEX, encoding="utf-8")
-        codex.chmod(0o755)
+        if os.name == "nt":
+            assert repo is not None
+            codex_py = self.tmp / "fake_codex.py"
+            codex_py.write_text(FAKE_CODEX, encoding="utf-8")
+            gates_path = repo / ".verifystack" / "gates.json"
+            gates_doc = json.loads(gates_path.read_text(encoding="utf-8"))
+            gates_doc["verdict"]["runner"]["argv"] = [
+                sys.executable, str(codex_py), *gates_doc["verdict"]["runner"]["argv"][1:]
+            ]
+            gates_path.write_text(json.dumps(gates_doc, indent=2) + "\n", encoding="utf-8")
+            self.git(repo, "reset", "-q", "HEAD", "--", "calc", "tests")
+            self.git(repo, "add", ".verifystack/gates.json")
+            self.git(repo, "commit", "--amend", "--no-edit", "-q")
+            self.git(repo, "add", "calc", "tests")
+        else:
+            codex = bindir / "codex"
+            codex.write_text(FAKE_CODEX, encoding="utf-8")
+            codex.chmod(0o755)
         return dict(os.environ, PATH=str(bindir) + os.pathsep + os.environ["PATH"], CODEX_ARGV_LOG=str(self.tmp / "argv.json"))
 
     def vs(self, repo: Path, env: dict, *args: str) -> subprocess.CompletedProcess:
@@ -106,7 +121,7 @@ class CodexTrialRepoTests(unittest.TestCase):
         trial_repo.build(repo, False)
         for rel in (".codex/agents/verifystack-verifier.toml", ".codex/hooks.json", ".agents/skills"):
             self.assertTrue((repo / rel).exists(), rel)
-        env = self.fake_env()
+        env = self.fake_env(repo)
         gate = self.vs(repo, env, "gate", "--full")
         self.assertEqual(gate.returncode, 0, gate.stdout + gate.stderr)
         review = self.review(repo, env)
@@ -126,7 +141,7 @@ class CodexTrialRepoTests(unittest.TestCase):
     def test_a_spend_cap_exit_is_inconclusive_never_pass(self) -> None:
         repo = self.tmp / "capped"
         trial_repo.build(repo, False)
-        env = dict(self.fake_env(), CODEX_FAKE="spend-cap")
+        env = dict(self.fake_env(repo), CODEX_FAKE="spend-cap")
         self.assertEqual(self.vs(repo, env, "gate", "--full").returncode, 0)
         review = self.review(repo, env)
         self.assertEqual(review.returncode, 2, review.stdout + review.stderr)  # INCONCLUSIVE
