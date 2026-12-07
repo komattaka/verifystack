@@ -23,10 +23,10 @@ adapters     Claude Code / Codex / Grok Build / Antigravity   (convenience only)
    |
 enforcement  git hooks (pre-commit, pre-push) + CI            (the only blocking layer)
    |
-portable core  vs.py: gate / patch-id / review / verdict      (guarantee; stdlib Python 3.9+)
+portable core  vs.py: gate / patch-id / review / verdict      (guarantee; stdlib Python 3.12+)
 ```
 
-- **Core**: stdlib-only Python 3.9+ on macOS, Linux and Windows.
+- **Core**: stdlib-only Python 3.12+ on macOS, Linux and Windows.
 - **Enforcement**: git hooks and `vs ci`. Only these block.
 - **Adapters**: per-tool config, agent definitions and end-of-turn reminders. A wrong adapter can only make a verdict INCONCLUSIVE, never PASS.
 - **Tool neutrality**: no tool is privileged; the guarantee row is identical for every tool.

@@ -798,6 +798,28 @@ class VerifyStackTests(unittest.TestCase):
             self.assertEqual(res["pass_all_k"], 1.0)
             self.assertFalse((repo / "dirty_marker.txt").exists())
 
+    def test_python_312_minimum_requirement_and_ci_matrix(self) -> None:
+        import contextlib
+        import io
+        import run_replay as run_replay_mod
+        import vs as vs_mod
+
+        with contextlib.redirect_stderr(io.StringIO()) as buf:
+            self.assertEqual(vs_mod._check_python_version((3, 11)), 3)
+        self.assertIn("Python 3.12+ is required", buf.getvalue())
+        self.assertIsNone(vs_mod._check_python_version((3, 12)))
+
+        with contextlib.redirect_stderr(io.StringIO()) as buf2:
+            self.assertEqual(run_replay_mod._check_python_version((3, 11)), 3)
+        self.assertIn("Python 3.12+ is required", buf2.getvalue())
+        self.assertIsNone(run_replay_mod._check_python_version((3, 12)))
+
+        ci_text = (KIT_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn('python-version: ["3.12"]', ci_text)
+        self.assertNotIn('"3.11"', ci_text)
+        self.assertNotIn('"3.9"', ci_text)
+        self.assertNotIn("ubuntu-24.04", ci_text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""verifystack core CLI (stdlib only, Python 3.9+).
+"""verifystack core CLI (stdlib only, Python 3.12+).
 
 Usage: python3 .verifystack/scripts/vs.py <command> ...   (Windows: py -3 ...)
 
@@ -176,7 +176,24 @@ def _default_scope(args: argparse.Namespace) -> None:
             )
 
 
+MIN_PYTHON = (3, 12)
+
+
+def _check_python_version(version_info: Optional[tuple] = None) -> Optional[int]:
+    ver = sys.version_info if version_info is None else version_info
+    if tuple(ver[:2]) < MIN_PYTHON:
+        sys.stderr.write(
+            f"vs: config error: Python {MIN_PYTHON[0]}.{MIN_PYTHON[1]}+ is required "
+            f"(running {ver[0]}.{ver[1]})\n"
+        )
+        return patchid.EXIT_CONFIG
+    return None
+
+
 def main(argv: Optional[List[str]] = None) -> int:
+    ver_rc = _check_python_version()
+    if ver_rc is not None:
+        return ver_rc
     args = _build_parser().parse_args(argv)
     try:
         _default_scope(args)

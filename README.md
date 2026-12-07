@@ -59,7 +59,7 @@ flowchart LR
 
 ## Quick Start
 
-**Prerequisites**: Python 3.9+ (stdlib only for the kit itself). The test commands in your project's `.verifystack/gates.json` (e.g. `pytest`) run in the interpreter that runs `quality_gate.py`, so install your project's test dependencies there.
+**Prerequisites**: Python 3.12+ (stdlib only for the kit itself; on macOS use Homebrew, `uv`, or `pyenv` rather than Apple's stock `/usr/bin/python3`). The test commands in your project's `.verifystack/gates.json` (e.g. `pytest`) run in the interpreter that runs `quality_gate.py`, so install your project's test dependencies there.
 
 > Commands below use `python3` (macOS/Linux). On Windows, use `py -3` (or `python`) instead, e.g. `py -3 scripts/validate_kit.py`.
 

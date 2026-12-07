@@ -155,10 +155,7 @@ def _rmtree(path: Path) -> None:
         except OSError:
             pass
 
-    if sys.version_info >= (3, 12):
-        shutil.rmtree(path, onexc=_fix)
-    else:
-        shutil.rmtree(path, onerror=_fix)
+    shutil.rmtree(path, onexc=_fix)
 
 
 def _quote_arg(value: str) -> str:
@@ -1003,7 +1000,24 @@ def format_markdown(summary: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+MIN_PYTHON = (3, 12)
+
+
+def _check_python_version(version_info: tuple[int, ...] | None = None) -> int | None:
+    ver = sys.version_info if version_info is None else version_info
+    if tuple(ver[:2]) < MIN_PYTHON:
+        sys.stderr.write(
+            f"run_replay: config error: Python {MIN_PYTHON[0]}.{MIN_PYTHON[1]}+ is required "
+            f"(running {ver[0]}.{ver[1]})\n"
+        )
+        return 3
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
+    ver_rc = _check_python_version()
+    if ver_rc is not None:
+        return ver_rc
     parser = argparse.ArgumentParser(description="verifystack Mode B isolated git worktree replay runner")
     parser.add_argument("--repo-root", type=Path, default=Path.cwd(), help="Target git repository root")
     parser.add_argument("--manifest", type=Path, default=None, help="Optional JSON manifest for commit/trials/cmds")

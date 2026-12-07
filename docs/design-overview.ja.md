@@ -23,10 +23,10 @@ adapters   Claude Code / Codex / Grok Build / Antigravity   (利便性のみ)
    |
 enforcement  git hooks (pre-commit, pre-push) + CI           (ここだけがブロックする)
    |
-portable core  vs.py: gate / patch-id / review / verdict     (保証。stdlib Python 3.9+)
+portable core  vs.py: gate / patch-id / review / verdict     (保証。stdlib Python 3.12+)
 ```
 
-- **コア**: 標準ライブラリのみの Python 3.9+。macOS / Linux / Windows で動く。
+- **コア**: 標準ライブラリのみの Python 3.12+。macOS / Linux / Windows で動く。
 - **強制**: git hooks と `vs ci`。ブロックするのはここだけ。
 - **アダプタ**: ツールごとの設定・エージェント定義・終了時リマインダ。誤っていても verdict を INCONCLUSIVE にできるだけで、PASS にはできない。
 - **ツール中立**: 特定ツールを特別扱いしない。保証の行は全ツールで同一。
