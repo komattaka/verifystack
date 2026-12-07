@@ -710,6 +710,21 @@ class GateIntegrationTests(CliCase):
         self.assertIn("decision_store", names)
         self.assertFalse(any(n.startswith("decision_check_") for n in names))
 
+    def test_double_star_scope_matches_direct_child_and_runs_gate_check(self) -> None:
+        repo = self.decision_repo([PY, "-c", "import sys; sys.exit(1)"], scope=("src/**/*.py",))
+        self.commit_file(repo, "src/main.py", "x = 1\n")
+        rc, out, err = self.vs(repo, "gate", "--full", "--base", "HEAD~1")
+        self.assertEqual(rc, gates.EXIT_FAIL, (out, err))
+        self.assertIn("[FAIL] decision_check_", out)
+
+    def test_append_record_leaves_no_untracked_lock_in_repo(self) -> None:
+        repo = self.make_repo({})
+        add_record(repo, draft("first"), now=decisions.utc_now() - timedelta(minutes=2))
+        st = self.git(repo, "status", "--porcelain")
+        self.assertEqual(st.strip(), "?? .verifystack/decisions.jsonl")
+        untracked = self.git(repo, "ls-files", "--others", "--exclude-standard").splitlines()
+        self.assertEqual(untracked, [".verifystack/decisions.jsonl"])
+
 
 class BriefAndInstallerTests(CliCase):
     def test_review_prepare_brief_points_at_the_active_set(self) -> None:

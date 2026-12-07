@@ -14,6 +14,7 @@ binding is never guessed.
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import re
@@ -29,6 +30,47 @@ EXIT_CONFIG = 3
 VERDICT_EXCLUDE = ":(exclude).verifystack/verdicts/**"
 GATES_RELPATH = Path(".verifystack") / "gates.json"
 BASE_ENV = "VERIFYSTACK_BASE"
+GIT_HOOK_ENV_VARS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_PREFIX",
+)
+
+
+def glob_match(path: str, pattern: str) -> bool:
+    """Match a POSIX relative path against a glob, supporting `**/` for zero or more directories."""
+    norm_path = path.replace("\\", "/")
+    norm_pat = pattern.replace("\\", "/")
+    if "**/" not in norm_pat:
+        return fnmatch.fnmatchcase(norm_path, norm_pat)
+    candidates = [norm_pat]
+    seen = {norm_pat}
+    idx = 0
+    while idx < len(candidates) and len(seen) < 64:
+        cur = candidates[idx]
+        idx += 1
+        if fnmatch.fnmatchcase(norm_path, cur):
+            return True
+        if cur.startswith("**/"):
+            nxt = cur[3:]
+            if nxt not in seen:
+                seen.add(nxt)
+                candidates.append(nxt)
+        pos = 0
+        while True:
+            found = cur.find("/**/", pos)
+            if found == -1:
+                break
+            nxt = cur[:found] + "/" + cur[found + 4:]
+            if nxt not in seen and len(seen) < 64:
+                seen.add(nxt)
+                candidates.append(nxt)
+            pos = found + 1
+    return False
 
 # Pinned exactly as in design §3.2, plus pins for every remaining knob that changes
 # the diff text (the isolated repository has no config, so these are belt and braces).

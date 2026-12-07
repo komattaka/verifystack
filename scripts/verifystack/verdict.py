@@ -16,7 +16,6 @@ An ``attested_by: vs`` verdict also needs the runner attestation record (D12).
 from __future__ import annotations
 
 import datetime
-import fnmatch
 import hashlib
 import importlib
 import json
@@ -216,10 +215,7 @@ def current_branch(repo_root: Path) -> Optional[str]:
 
 
 def _glob_hit(path: str, pattern: str) -> bool:
-    pattern = pattern.replace("\\", "/")
-    if fnmatch.fnmatchcase(path, pattern):
-        return True
-    return pattern.startswith("**/") and fnmatch.fnmatchcase(path, pattern[3:])
+    return patchid.glob_match(path, pattern)
 
 
 def _hub_touches(paths: List[str]) -> Tuple[Optional[bool], List[str]]:

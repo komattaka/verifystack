@@ -22,17 +22,29 @@ verifier brief points at ``vs decision active``).
 
 from __future__ import annotations
 
-import fnmatch
+import contextlib
+import errno
 import hashlib
 import json
 import os
 import sys
+import tempfile
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from . import findings, jsonschema_lite, patchid
+
+try:  # POSIX
+    import fcntl  # type: ignore[import]
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None  # type: ignore[assignment]
+try:  # Windows
+    import msvcrt  # type: ignore[import]
+except ImportError:
+    msvcrt = None  # type: ignore[assignment]
 
 SCHEMA_ID = "verifystack/decision@1"
 SCHEMA_FILE = "decision.schema.json"
@@ -235,33 +247,86 @@ def load_store(root: Path) -> Store:
     return parse_store(raw, load_schema())
 
 
+def _decision_lock_path(root: Path) -> Path:
+    root_path = Path(root)
+    if root_path.is_dir():
+        rc, gdir, _ = patchid._git_real(root_path, "rev-parse", "--absolute-git-dir")
+        if rc == 0 and gdir:
+            candidate = Path(gdir)
+            if candidate.is_dir():
+                return candidate / "verifystack-decisions.lock"
+    digest = sha256_text(str(root_path.resolve()))[:16]
+    return Path(tempfile.gettempdir()) / f"verifystack-decisions-{digest}.lock"
+
+
+@contextlib.contextmanager
+def _decision_lock(root: Path, timeout_sec: float = 10.0) -> Iterator[None]:
+    lock_path = _decision_lock_path(root)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(str(lock_path), "a+b") as fh:
+        if fh.seek(0, os.SEEK_END) == 0:
+            fh.write(b"\0")
+            fh.flush()
+        if fcntl is not None:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+        elif msvcrt is not None:  # pragma: no cover - Windows
+            deadline = time.monotonic() + timeout_sec
+            while True:
+                fh.seek(0)
+                try:
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as exc:
+                    if time.monotonic() >= deadline:
+                        raise DecisionError(f"cannot lock decision store: {exc}") from exc
+                    time.sleep(0.02)
+            try:
+                yield
+            finally:
+                try:
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+        else:
+            yield
+
+
 def append_record(root: Path, record: Dict[str, Any]) -> Dict[str, Any]:
     """Verify the store, chain ``record`` onto it, validate, append one line. Returns the stored record."""
     schema = load_schema()
-    store = load_store(root)  # a broken store is never appended to
-    final = dict(record)
-    final["prev_sha256"] = store.head
-    problems = validate_record(final, schema)
-    if problems:
-        raise DecisionError("invalid record: " + "; ".join(problems[:5]))
-    if final["id"] != compute_id(final):
-        raise DecisionError("id does not match the record content")
-    known = {r["id"] for r in store.records}
-    if final["id"] in known:
-        raise DecisionError(f"duplicate id {final['id']}")
-    missing = [s for s in final["supersedes"] if s not in known]
-    if missing:
-        raise DecisionError("supersedes unknown id(s): " + ", ".join(missing))
-    path = store_path(root)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data = (canonical(final) + "\n").encode("utf-8")
-    fd = os.open(str(path), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
-    try:
-        with os.fdopen(fd, "ab") as fh:
-            fh.write(data)
-    except OSError as exc:
-        raise DecisionError(f"cannot write {STORE_RELPATH.as_posix()}: {exc.strerror or exc}") from exc
-    return final
+    with _decision_lock(root):
+        store = load_store(root)  # a broken store is never appended to
+        final = dict(record)
+        final["prev_sha256"] = store.head
+        problems = validate_record(final, schema)
+        if problems:
+            raise DecisionError("invalid record: " + "; ".join(problems[:5]))
+        if final["id"] != compute_id(final):
+            raise DecisionError("id does not match the record content")
+        known = {r["id"] for r in store.records}
+        if final["id"] in known:
+            raise DecisionError(f"duplicate id {final['id']}")
+        missing = [s for s in final["supersedes"] if s not in known]
+        if missing:
+            raise DecisionError("supersedes unknown id(s): " + ", ".join(missing))
+        path = store_path(root)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        data = (canonical(final) + "\n").encode("utf-8")
+        fd = os.open(str(path), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+        try:
+            with os.fdopen(fd, "ab") as fh:
+                fh.write(data)
+        except OSError as exc:
+            raise DecisionError(f"cannot write {STORE_RELPATH.as_posix()}: {exc.strerror or exc}") from exc
+        return final
 
 
 # --------------------------------------------------------------------------- drafts
@@ -387,8 +452,7 @@ def active_records(records: Sequence[Dict[str, Any]], now: datetime) -> List[Dic
 
 
 def scope_matches(record: Dict[str, Any], path: str) -> bool:
-    posix = path.replace("\\", "/")
-    return any(fnmatch.fnmatchcase(posix, glob) for glob in record["scope"])
+    return any(patchid.glob_match(path, glob) for glob in record["scope"])
 
 
 def _one_line(text: str) -> str:

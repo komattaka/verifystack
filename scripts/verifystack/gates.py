@@ -17,7 +17,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import errno
-import fnmatch
 import hashlib
 import json
 import os
@@ -483,8 +482,7 @@ def _tests_ran(kind: Optional[str], output: str) -> Optional[int]:
 
 
 def _glob_match(path: str, patterns: Sequence[str]) -> bool:
-    posix = path.replace("\\", "/")
-    return any(fnmatch.fnmatchcase(posix, pat) for pat in patterns)
+    return any(patchid.glob_match(path, pat) for pat in patterns)
 
 
 def expand_changed(cmd: List[str], paths: Sequence[str]) -> List[str]:
@@ -505,9 +503,12 @@ def expand_changed(cmd: List[str], paths: Sequence[str]) -> List[str]:
 def run_entry(repo_root: Path, name: str, entry: Entry, paths: Sequence[str]) -> CheckResult:
     cmd = entry.command
     resolved_cmd = _resolve_command(expand_changed(cmd, paths))
+    clean_env = os.environ.copy()
+    for key in patchid.GIT_HOOK_ENV_VARS:
+        clean_env.pop(key, None)
     try:
         proc = subprocess.run(
-            resolved_cmd, cwd=str(repo_root), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            resolved_cmd, cwd=str(repo_root), env=clean_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             check=False,
         )
     except OSError as exc:

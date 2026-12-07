@@ -319,6 +319,52 @@ class LockTests(GateCase):
         with gates.gate_lock(gates.git_dir(repo), 0.2):  # stale lock file left behind: still acquirable
             pass
 
+    def test_changed_glob_double_star_matches_zero_and_nested_dirs(self) -> None:
+        dump = "import sys, json; open('args.json', 'a').write(json.dumps(sys.argv[1:]) + '\\n')"
+        repo = self.make_repo(
+            {"quality_gate_commands": [{"command": [PY, "-c", dump, "{changed}"], "tier": "fast", "changed_glob": ["src/**/*.py"]}]}
+        )
+        (repo / "src").mkdir()
+        (repo / "src" / "main.py").write_text("x = 1\n", encoding="utf-8")
+        (repo / "src" / "sub").mkdir()
+        (repo / "src" / "sub" / "nested.py").write_text("y = 2\n", encoding="utf-8")
+        (repo / "other").mkdir()
+        (repo / "other" / "skip.py").write_text("z = 3\n", encoding="utf-8")
+        self.git(repo, "add", "src/main.py", "src/sub/nested.py", "other/skip.py")
+        rc, out, err = self.vs(repo, "gate", "--fast")
+        self.assertEqual(rc, gates.EXIT_PASS, (out, err))
+        lines = [json.loads(line) for line in (repo / "args.json").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(sorted(lines[0]), ["src/main.py", "src/sub/nested.py"])
+
+    def test_run_entry_strips_inherited_git_hook_env_vars(self) -> None:
+        outer = self.make_repo({}, name="outer")
+        script = (
+            "import pathlib, subprocess, tempfile\n"
+            "with tempfile.TemporaryDirectory() as d:\n"
+            "    p = pathlib.Path(d) / 'r'\n"
+            "    p.mkdir()\n"
+            "    subprocess.run(['git', 'init'], cwd=p, check=True)\n"
+            "    subprocess.run(['git', 'config', 'user.email', 'leak@example.com'], cwd=p, check=True)\n"
+            "    subprocess.run(['git', 'config', 'user.name', 'Leak'], cwd=p, check=True)\n"
+            "    (p / 'a.txt').write_text('hi\\n')\n"
+            "    subprocess.run(['git', 'add', 'a.txt'], cwd=p, check=True)\n"
+            "    subprocess.run(['git', 'commit', '-m', 'init'], cwd=p, check=True)\n"
+        )
+        entry = gates.Entry(command=[sys.executable, "-c", script], tier="fast")
+        with mock.patch.dict(
+            os.environ,
+            {
+                "GIT_DIR": str(outer / ".git"),
+                "GIT_INDEX_FILE": str(outer / ".git" / "index"),
+                "GIT_WORK_TREE": str(outer),
+            },
+        ):
+            res = gates.run_entry(outer, "temp_git_test", entry, [])
+        self.assertTrue(res.passed, res.output or res.detail)
+        cfg = (outer / ".git" / "config").read_text(encoding="utf-8")
+        self.assertNotIn("bare = true", cfg)
+        self.assertNotIn("leak@example.com", cfg)
+
 
 if __name__ == "__main__":
     unittest.main()
