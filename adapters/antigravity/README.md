@@ -28,7 +28,7 @@ Three opt-in keys of `runner.json` make the transport work with agy:
 - `--settings {settings}`: the runner passes an inline `permissions.allow` list so the headless verifier
   can work (headless mode cannot prompt, every other command is auto-denied): `command(<vs> patch-id)`,
   `diff`, `gate`, `decision active|show`, `git diff|status|log|show`, `python3|python -m unittest|pytest`
-  and `python3 .verifystack-probe/`. The argv is a list and no shell is involved (`runner.launch`), so the JSON
+  and `python3 .verifystack-probe/`, plus `read_file(<runner temp dir>)` (and its resolved form) so the verifier can read the worktree and the schema copy outside the agy workspace. The argv is a list and no shell is involved (`runner.launch`), so the JSON
   needs no extra quoting on Windows; `--settings` also accepts a file path (help), unused so far.
   `--dangerously-skip-permissions` is never passed.
 
@@ -54,7 +54,8 @@ recorded output of `vs review --runner` and plain `agy -p` calls on the owner's 
 |---|---|---|
 | `-p`, `--output-format json`, `--json-schema FILE`, `--model`, `--effort`, `--settings` exist | verified | help, owner run |
 | `--json-schema` takes a path to a `.json` file; agy turns it into a Gemini function declaration, so **every node needs `type`**, `enum`/`const` without `type` is rejected, type arrays (`["string","null"]`) are unsupported (use `nullable: true`), and `additionalProperties`, `const`, `pattern`, `$schema` are likely unsupported; the API reports one error at a time | verified (the strict schema was rejected with exit 3, `status: ERROR`, `finished_reason: error`: `INVALID_ARGUMENT (code 400) ... parameters.verifier.tier schema didn't specify the schema type field`, the other run on `parameters.findings.status`) | owner run |
-| The derived Gemini schema (`schema_dialect: gemini`) is accepted by agy, with `minItems/maxItems/minimum/maxLength/title/nullable` as kept, and the model returns `structured_output` | pending owner run | owner run |
+| The derived Gemini schema (`schema_dialect: gemini`) is accepted by agy (the 400 error is gone, owner run 2026-12-07) | verified | owner run |
+| Reads inside the agy workspace (cwd), gitignored files included, need no rule; a read of an absolute path outside cwd is soft-denied (`denied_actions:[{"action":"read_file"}]`, INCONCLUSIVE); `read_file(<absolute dir>)` allows files under that dir (prefix match), `read_file(<dir>/**)` does NOT match, a bare `read_file` allows everything (too broad, unused) | verified | owner run 2026-12-07 |
 | `--model` takes an `agy models` slug; an unknown slug is a non-zero exit (1) with `status: ERROR` | verified | docs, owner run |
 | `--effort` values `low medium high xhigh max`; `--model gemini-4-neon-medium --effort high` exits 1 with `invalid model selection ...: --model gemini-4-neon-medium conflicts with --effort=high`; `--effort medium` with that slug succeeds | verified (the runner never builds a conflicting pair: `effort_from_slug`) | owner run |
 | `--mode` values are `accept-edits`, `auto`, `plan`; `default` is not valid (stderr `warning: unrecognized --mode value "default" (valid: accept-edits, auto, plan)`); the runner passes no `--mode` | verified | owner run |
@@ -66,7 +67,7 @@ recorded output of `vs review --runner` and plain `agy -p` calls on the owner's 
 | `--settings '{"permissions":{"allow":["command(git status)"]}}'` pre-approves a command in a headless run (SUCCESS); the rule syntax is `command(<target>)` | verified | owner run |
 | What `command(<target>)` matches beyond an exact command: arguments after the target (`git status --short` under `command(git status)` appears to match), a partial-token prefix such as `command(python3 .verifystack-probe/)`, and chained shapes (`;`, `&&`, `|`) | pending owner run | owner run |
 | `--settings` as a file path instead of an inline JSON string (help says both work) | pending owner run | help |
-| Whether the verifier's `vs` commands, `git`, unit-test and probe runs all run unprompted with the allow-list on a real review | pending owner run | owner run |
+| The allow-listed commands run unprompted on a real review (at least the first three ran, owner run 2026-12-07); whether a whole review completes with the temp-dir read rule | pending owner run | owner run |
 | `--print-timeout` default unlimited; on expiry partial output and exit 0 | verified (binary); not passed, vs owns the timeout | binary |
 | Hook file `.agents/hooks.json`: named hooks at the top level, `Stop` is a flat handler list, `type: command`, `timeout` seconds | verified | docs, binary |
 | Stop hook output `{"decision": "continue", "reason": ...}`; any other value lets the agent stop; stdin carries `continuationActive` | verified | docs, binary |

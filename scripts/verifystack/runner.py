@@ -56,7 +56,7 @@ import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import KIT_VERSION, findings, jsonschema_lite, patchid, profiles, review, verdict
 
@@ -330,19 +330,30 @@ def reconcile_effort(model: Optional[str], effort: Optional[str]) -> Optional[st
     return match.group(1)
 
 
-def verifier_settings(vs_cmd: str) -> str:
+def verifier_settings(vs_cmd: str, read_dirs: Sequence[Path] = ()) -> str:
     """Inline ``--settings`` JSON: narrow ``permissions.allow`` rules so a headless verifier can read and reproduce.
 
     Headless runs cannot prompt, so every other command is denied automatically. The rules cover
     only the vs commands of the brief, read-only git, and test or probe runs (``command(<target>)``
     syntax). There is deliberately no ``--dangerously-skip-permissions``.
+
+    ``read_dirs`` are directories outside the agy workspace that the verifier must read (the runner temp
+    dir): each becomes ``read_file(<dir>)``, a prefix rule (owner run 2026-12-07: ``<dir>/**`` does not
+    match, a bare ``read_file`` allows everything and is never used). Reads inside the cwd need no rule.
     """
     rules = [f"{vs_cmd} {sub}" for sub in ("patch-id", "diff", "gate", "decision active", "decision show")]
     rules += ["git diff", "git status", "git log", "git show"]
     for py in ("python3", "python"):
         rules += [f"{py} -m unittest", f"{py} -m pytest"]
     rules.append("python3 .verifystack-probe/")
-    return json.dumps({"permissions": {"allow": [f"command({r})" for r in rules]}}, separators=(",", ":"))
+    allow = [f"command({r})" for r in rules]
+    seen: List[str] = []
+    for d in read_dirs:
+        for form in (str(d), str(d.resolve())):  # macOS: /var resolves to /private/var
+            if form not in seen:
+                seen.append(form)
+    allow += [f"read_file({form})" for form in seen]
+    return json.dumps({"permissions": {"allow": allow}}, separators=(",", ":"))
 
 
 # --------------------------------------------------------------------------- extractors
@@ -814,7 +825,7 @@ def run(
                 "effort": launch_effort,
                 "prompt": brief,
                 "last_message": str(last_message),
-                "settings": verifier_settings(_vs_command(wt.path)),
+                "settings": verifier_settings(_vs_command(wt.path), [wt.tmp]),
             }
             argv = render_argv(rcfg.argv, values)
             before = tree_snapshot(root)

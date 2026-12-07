@@ -205,6 +205,20 @@ class VerifierSettingsTests(unittest.TestCase):
         allow = self.allow(vs)
         self.assertIn(f"command({vs} diff)", allow)  # JSON-escaped by json.dumps, one argv element, no shell
 
+    def test_read_rule_for_the_temp_dir_only(self) -> None:
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            raw = runner.verifier_settings(self.VS, [tmp])
+            allow = json.loads(raw)["permissions"]["allow"]
+            self.assertIn(f"read_file({tmp})", allow)
+            self.assertIn(f"read_file({tmp.resolve()})", allow)
+            reads = [r for r in allow if r.startswith("read_file")]
+            self.assertTrue(all(r.startswith("read_file(") and r.endswith(")") and "*" not in r for r in reads), reads)
+            self.assertNotIn("read_file", allow)  # never a bare tool
+            self.assertNotIn(str(KIT_ROOT), raw)  # no rule for the author repo
+        self.assertFalse([r for r in self.allow() if r.startswith("read_file")])  # none without read_dirs
+
     def test_placeholder_substitution_does_not_rescan_the_json(self) -> None:
         raw = runner.verifier_settings(self.VS)
         out = runner.render_argv(["agy", "--settings", "{settings}"], {"settings": raw})

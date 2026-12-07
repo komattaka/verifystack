@@ -46,7 +46,7 @@ def walk(node):  # the Gemini function-declaration dialect: a type on every node
 
 walk(schema)
 settings = json.loads(args[args.index("--settings") + 1])
-assert all(r.startswith("command(") for r in settings["permissions"]["allow"]), settings
+assert all(r.startswith(("command(", "read_file(")) for r in settings["permissions"]["allow"]), settings
 
 def vs(kind):
     argv = re.search(r"`(python3 [^`]*? " + kind + r" [^`]*)`", prompt).group(1).split()
@@ -145,6 +145,10 @@ class TrialRepoTests(unittest.TestCase):
         allow = json.loads(argv[argv.index("--settings") + 1])["permissions"]["allow"]
         self.assertIn("command(git diff)", allow)
         self.assertTrue(any(rule.endswith(" patch-id)") and ".verifystack/scripts/vs.py" in rule for rule in allow), allow)
+        reads = [r for r in allow if r.startswith("read_file(")]
+        self.assertTrue(reads, allow)  # the runner temp dir, outside the agy workspace
+        self.assertNotIn("read_file", allow)  # never a bare tool
+        self.assertFalse([r for r in reads if str(repo) in r], reads)  # no rule for the author repo
         self.assertNotIn("--dangerously-skip-permissions", argv)
         self.assertNotIn("--mode", argv)
         verdicts = sorted((repo / ".verifystack" / "verdicts").glob("*.json"))
