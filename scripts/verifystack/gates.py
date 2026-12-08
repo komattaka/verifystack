@@ -8,8 +8,12 @@ result is written to ``.verifystack/run/<patch-id>/layer1.json``.
 
 Result model: every check is a hard PASS or FAIL (the v0.4 0-100 score is gone). A gate run
 reports exit 0 PASS, 1 FAIL, 2 INCONCLUSIVE (busy lock, dirty tree), 3 configuration error.
-A malformed entry or an unknown ``tier`` is a FAIL. One gate runs per worktree at a time
-(``<git-dir>/verifystack-gate.lock``, an OS lock released when the process dies; no PID probing).
+A malformed entry, an unknown ``tier`` or an unknown ``kind`` is a FAIL. One gate runs per worktree at a
+time (``<git-dir>/verifystack-gate.lock``, an OS lock released when the process dies; no PID probing).
+
+Zero-test guard vs ``kind`` (optional, one of ``test``, ``e2e``, ``quality_gate``, ``check``): the guard
+follows the command, never the label. A recognised runner (pytest, unittest) is always guarded. For any other
+command, ``kind`` e2e/quality_gate/check only replaces the "unrecognised runner" note with ``kind=<kind>``.
 """
 
 from __future__ import annotations
@@ -46,7 +50,10 @@ EXIT_INCONCLUSIVE = 2
 EXIT_CONFIG = patchid.EXIT_CONFIG
 
 TIERS = ("fast", "full")
-ENTRY_KEYS = ("command", "allow_zero_tests", "tier", "changed_glob")
+ENTRY_KEYS = ("command", "allow_zero_tests", "tier", "changed_glob", "kind")
+# ``kind`` is an informational label for a custom (unrecognised-runner) command. It never switches the
+# zero-test guard off: a recognised test runner is guarded whatever ``kind`` says (see ``run_entry``).
+ENTRY_KINDS = ("test", "e2e", "quality_gate", "check")
 CHANGED_TOKEN = "{changed}"
 CHANGED_MAX_CHARS = 8000
 DEFAULT_LOCK_WAIT = 300.0
@@ -105,6 +112,7 @@ class Entry:
     allow_zero_tests: bool = False
     tier: str = "full"
     changed_glob: List[str] = field(default_factory=list)
+    kind: Optional[str] = None
 
 
 # --------------------------------------------------------------------------- git helpers
@@ -394,7 +402,10 @@ def normalize_entry(raw: object, default_tier: str = "full") -> Tuple[Optional[E
     glob = raw.get("changed_glob", [])
     if not isinstance(glob, list) or not all(isinstance(g, str) and g for g in glob):
         return None, "'changed_glob' must be a list of non-empty strings"
-    return Entry([str(p) for p in cmd], raw.get("allow_zero_tests") is True, tier, list(glob)), ""
+    kind = raw.get("kind")
+    if "kind" in raw and kind not in ENTRY_KINDS:  # an unknown (or null / non-string) kind never passes silently
+        return None, f"unknown kind {kind!r} (expected one of {list(ENTRY_KINDS)})"
+    return Entry([str(p) for p in cmd], raw.get("allow_zero_tests") is True, tier, list(glob), kind), ""
 
 
 def load_config(repo_root: Path) -> Tuple[Dict[str, object], Optional[str]]:
@@ -500,6 +511,10 @@ def expand_changed(cmd: List[str], paths: Sequence[str]) -> List[str]:
     return out
 
 
+# Kinds that declare a custom command (not a Python test runner) so the "unrecognised runner" note is not shown.
+_CUSTOM_KINDS = tuple(k for k in ENTRY_KINDS if k != "test")
+
+
 def run_entry(repo_root: Path, name: str, entry: Entry, paths: Sequence[str]) -> CheckResult:
     cmd = entry.command
     resolved_cmd = _resolve_command(expand_changed(cmd, paths))
@@ -533,6 +548,8 @@ def run_entry(repo_root: Path, name: str, entry: Entry, paths: Sequence[str]) ->
                 f"; {missing.group(0).strip()} "
                 "(install the project's test dependencies into the interpreter that runs the gate)"
             )
+    elif entry.kind in _CUSTOM_KINDS:
+        extra = f"; kind={entry.kind}"
     else:
         extra = "; zero-test guard not applied (unrecognised runner)"
     return CheckResult(
