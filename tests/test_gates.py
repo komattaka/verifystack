@@ -188,6 +188,140 @@ class TierSemanticsTests(GateCase):
         self.assertFalse(hasattr(checks[0], "score"))
 
 
+class EntryKindTests(GateCase):
+    """``kind`` labels a custom command; it must never switch off the zero-test guard of a recognised runner."""
+
+    def run_kind_entry(self, command: List[str], kind: Optional[str], **extra: object) -> gates.CheckResult:
+        raw: dict = {"command": command, **extra}
+        if kind is not None:
+            raw["kind"] = kind
+        entry, err = gates.normalize_entry(raw)
+        self.assertEqual(err, "", raw)
+        assert entry is not None
+        return gates.run_entry(self.root, "gate_cmd_1", entry, [])
+
+    def test_the_four_valid_kinds_are_accepted(self) -> None:
+        self.assertEqual(gates.ENTRY_KINDS, ("test", "e2e", "quality_gate", "check"))
+        for kind in gates.ENTRY_KINDS:
+            entry, err = gates.normalize_entry({"command": [PY, "-c", "pass"], "kind": kind})
+            self.assertEqual(err, "", kind)
+            assert entry is not None
+            self.assertEqual(entry.kind, kind)
+
+    def test_kind_is_optional_and_defaults_to_none(self) -> None:
+        entry, err = gates.normalize_entry({"command": [PY, "-c", "pass"]})
+        self.assertEqual(err, "")
+        assert entry is not None
+        self.assertIsNone(entry.kind)
+        plain, err = gates.normalize_entry([PY, "-c", "pass"])
+        self.assertEqual(err, "")
+        assert plain is not None
+        self.assertIsNone(plain.kind)
+
+    def test_unknown_kind_is_rejected(self) -> None:
+        for bad in ("smoke", "E2E", "", "e2e ", None, 3, ["e2e"], {"e2e": True}, True):
+            entry, err = gates.normalize_entry({"command": [PY, "-c", "pass"], "kind": bad})
+            self.assertIsNone(entry, bad)
+            self.assertIn("unknown kind", err, bad)
+
+    def test_unknown_kind_is_fail_in_both_tiers(self) -> None:
+        repo = self.make_repo({"quality_gate_commands": [{"command": [PY, "-c", "pass"], "tier": "fast", "kind": "smoke"}]})
+        self.git(repo, "checkout", "-q", "-b", "work")
+        self.commit_file(repo, "a.txt", "x\n")
+        rc_fast, out_fast, _ = self.vs(repo, "gate", "--fast")
+        self.assertEqual(rc_fast, gates.EXIT_FAIL, out_fast)
+        self.assertIn("malformed", out_fast)
+        self.assertIn("unknown kind", out_fast)
+        rc_full, out_full, _ = self.vs(repo, "gate", "--full", "--base", "HEAD~1")
+        self.assertEqual(rc_full, gates.EXIT_FAIL, out_full)
+
+    def test_custom_e2e_script_has_no_unrecognised_runner_note(self) -> None:
+        res = self.run_kind_entry([PY, "-c", "pass"], "e2e")
+        self.assertTrue(res.passed, res.detail)
+        self.assertNotIn("unrecognised runner", res.detail)
+        self.assertIn("kind=e2e", res.detail)
+
+    def test_custom_quality_gate_script_has_no_unrecognised_runner_note(self) -> None:
+        res = self.run_kind_entry([PY, "-c", "pass"], "quality_gate")
+        self.assertTrue(res.passed, res.detail)
+        self.assertNotIn("unrecognised runner", res.detail)
+        self.assertIn("kind=quality_gate", res.detail)
+
+    def test_custom_check_script_has_no_unrecognised_runner_note(self) -> None:
+        res = self.run_kind_entry([PY, "-c", "pass"], "check")
+        self.assertNotIn("unrecognised runner", res.detail)
+        self.assertIn("kind=check", res.detail)
+
+    def test_custom_command_without_kind_keeps_unrecognised_runner_note(self) -> None:
+        res = self.run_kind_entry([PY, "-c", "pass"], None)
+        self.assertTrue(res.passed, res.detail)
+        self.assertIn("zero-test guard not applied (unrecognised runner)", res.detail)
+
+    def test_custom_command_with_kind_test_keeps_unrecognised_runner_note(self) -> None:
+        res = self.run_kind_entry([PY, "-c", "pass"], "test")
+        self.assertIn("zero-test guard not applied (unrecognised runner)", res.detail)
+
+    def test_custom_script_with_kind_still_fails_on_nonzero_exit(self) -> None:
+        for kind in ("e2e", "quality_gate", "check"):
+            res = self.run_kind_entry([PY, "-c", "import sys; sys.exit(1)"], kind)
+            self.assertFalse(res.passed, kind)
+            self.assertIn("exit 1", res.detail)
+
+    def test_unittest_with_kind_quality_gate_is_still_zero_test_guarded(self) -> None:
+        empty = self.root / "no_tests"
+        empty.mkdir()
+        command = [PY, "-m", "unittest", "discover", "-s", "no_tests"]
+        baseline = self.run_kind_entry(command, None)
+        self.assertFalse(baseline.passed, baseline.detail)
+        self.assertIn(gates.ZERO_TESTS_REASON, baseline.detail)
+        for kind in gates.ENTRY_KINDS:
+            res = self.run_kind_entry(command, kind)
+            self.assertFalse(res.passed, (kind, res.detail))
+            self.assertIn(gates.ZERO_TESTS_REASON, res.detail)
+            self.assertNotIn("kind=", res.detail)
+            self.assertEqual(res.exit, baseline.exit)
+
+    def test_unittest_with_kind_quality_gate_and_real_tests_passes_and_counts(self) -> None:
+        suite = self.root / "has_tests"
+        suite.mkdir()
+        (suite / "test_ok.py").write_text(
+            "import unittest\n\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n",
+            encoding="utf-8",
+        )
+        res = self.run_kind_entry([PY, "-m", "unittest", "discover", "-s", "has_tests"], "quality_gate")
+        self.assertTrue(res.passed, res.detail)
+        self.assertEqual(res.tests_ran, 1)
+
+    def test_pytest_with_kind_e2e_is_still_zero_test_guarded(self) -> None:
+        for output, code in (("no tests ran in 0.01s", 5), ("collected 0 items", 0), ("", 5)):
+            completed = subprocess.CompletedProcess(["pytest"], code, stdout=output.encode(), stderr=b"")
+            for kind in (None, *gates.ENTRY_KINDS):
+                with mock.patch.object(gates.subprocess, "run", return_value=completed):
+                    res = self.run_kind_entry(["pytest", "-q"], kind)
+                self.assertFalse(res.passed, (kind, output, res.detail))
+                self.assertIn(gates.ZERO_TESTS_REASON, res.detail)
+                self.assertNotIn("kind=", res.detail)
+
+    def test_pytest_with_kind_e2e_and_allow_zero_tests_is_the_only_opt_out(self) -> None:
+        completed = subprocess.CompletedProcess(["pytest"], 5, stdout=b"no tests ran", stderr=b"")
+        with mock.patch.object(gates.subprocess, "run", return_value=completed):
+            res = self.run_kind_entry(["pytest", "-q"], "e2e", allow_zero_tests=True)
+        self.assertTrue(res.passed, res.detail)
+        self.assertIn("allowed by allow_zero_tests", res.detail)
+
+    def test_kind_e2e_in_a_full_gate_run_cannot_hide_a_zero_test_runner(self) -> None:
+        (self.root / "empty").mkdir()
+        repo = self.make_repo(
+            {"quality_gate_commands": [{"command": [PY, "-m", "unittest", "discover", "-s", "empty"], "kind": "e2e"}]}
+        )
+        self.git(repo, "checkout", "-q", "-b", "work")
+        (repo / "empty").mkdir()
+        self.commit_file(repo, "a.txt", "x\n")
+        rc, out, _ = self.vs(repo, "gate", "--full", "--base", "HEAD~1")
+        self.assertEqual(rc, gates.EXIT_FAIL, out)
+        self.assertIn(gates.ZERO_TESTS_REASON, out)
+
+
 class FullGateTests(GateCase):
     def test_clean_tree_hint_is_scope_aware(self) -> None:
         repo = self.make_repo({"quality_gate_commands": [[PY, "-c", "pass"]]})

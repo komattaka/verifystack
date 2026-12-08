@@ -79,7 +79,7 @@ python3 scripts/init_project.py --target /path/to/your-repo --profile generic --
 # Want a minimal starter first? Use the Light escape hatch:
 python3 scripts/init_project.py --target /path/to/your-repo --profile generic --tier light --write-gates
 ```
-   - The gate fails closed when a recognised test runner (`python -m unittest|pytest`, `pytest`) executes 0 tests; a project with legitimately no tests can opt out per gate with `{"command": ["python", "-m", "unittest"], "allow_zero_tests": true}` in `.verifystack/gates.json`.
+   - The gate fails closed when a recognised test runner (`python -m unittest|pytest`, `pytest`) executes 0 tests; a project with legitimately no tests can opt out per gate with `{"command": ["python", "-m", "unittest"], "allow_zero_tests": true}` in `.verifystack/gates.json`. A custom domain check (headless E2E, baseline regression) can set `"kind": "e2e"` (or `quality_gate`, `check`); the label never disables the guard on a recognised runner and an unknown kind fails.
    - Supported `--profile` tools (works with both `scripts/init_project.py` and [install_into_repo.py](templates/install_into_repo.py)):
 
      | `--profile` value | Target Tool / Harness | Typical `--skills-dir` | Adapter File |
