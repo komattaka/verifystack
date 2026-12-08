@@ -263,23 +263,28 @@ def _scan_python_domain_signals(target_repo: Path, signals: dict[str, list[str]]
                 _add_evidence(signals, "ui_e2e", f"{path.name} mentions {dep}")
 
 
-def _detect_domain_signals(target_repo: Path) -> tuple[dict[str, list[str]], bool]:
-    """Fact-based domain-verification signals (no guessing); returns (signals, scan_truncated).
+def _detect_domain_signals(target_repo: Path) -> tuple[dict[str, list[str]], list[str]]:
+    """Fact-based domain-verification signals (no guessing); returns (signals, incomplete_reasons).
 
     Bounded: depth <= DOMAIN_SCAN_MAX_DEPTH, at most DOMAIN_SCAN_MAX_ENTRIES visited entries, dot-directories
     and dependency/build directories pruned, sorted traversal so the result is deterministic. Each signal lists
     at most DOMAIN_EVIDENCE_LIMIT evidence strings (repository-relative paths or manifest keys). The entry limit
-    is enforced per entry; ``scan_truncated`` is True only when an entry was left unvisited (a scan that ends
-    exactly at the limit is complete)."""
+    is enforced per entry. ``incomplete_reasons`` is empty only when the scan really covered everything: it names
+    the entry limit (an entry was left unvisited; ending exactly at the limit is complete) and the depth bound (a
+    non-skipped directory below it was not entered). Pruning dot-directories and skip-listed dependency/build
+    directories is not incompleteness. Missing evidence is never reported as a negative finding."""
     signals: dict[str, list[str]] = {key: [] for key in DOMAIN_SIGNAL_LABELS}
     visited = 0
     truncated = False
+    depth_pruned = False
     skip = SKIP_DIRS | DOMAIN_SCAN_SKIP_DIRS
     for dirpath, dirnames, filenames in os.walk(target_repo):
         rel_dir = Path(dirpath).relative_to(target_repo)
         depth = len(rel_dir.parts)
         dirnames[:] = sorted(d for d in dirnames if d not in skip and not d.startswith("."))
         if depth >= DOMAIN_SCAN_MAX_DEPTH:
+            if dirnames:  # only non-skipped directories are left here, so something real was not entered
+                depth_pruned = True
             dirnames[:] = []
         for name in dirnames:
             if visited >= DOMAIN_SCAN_MAX_ENTRIES:  # an entry remains unvisited: the scan is incomplete
@@ -309,7 +314,14 @@ def _detect_domain_signals(target_repo: Path) -> tuple[dict[str, list[str]], boo
             break
     _scan_package_domain_signals(target_repo, signals)
     _scan_python_domain_signals(target_repo, signals)
-    return signals, truncated
+    reasons: list[str] = []
+    if truncated:
+        reasons.append(f"Domain-signal scan stopped after {DOMAIN_SCAN_MAX_ENTRIES} entries; the signals below may be incomplete.")
+    if depth_pruned:
+        reasons.append(
+            f"Domain-signal scan did not descend below depth {DOMAIN_SCAN_MAX_DEPTH}; the signals below may be incomplete."
+        )
+    return signals, reasons
 
 
 VALID_TIERS = ("full", "light")
@@ -492,11 +504,9 @@ def detect_repository_profile(target_repo: Path) -> dict[str, Any]:
     if git_remote is False:
         notes.append(NO_REMOTE_NOTE)
 
-    domain_signals, domain_scan_truncated = _detect_domain_signals(target_repo)
-    if domain_scan_truncated:
-        notes.append(
-            f"Domain-signal scan stopped after {DOMAIN_SCAN_MAX_ENTRIES} entries; the signals below may be incomplete."
-        )
+    domain_signals, domain_scan_incomplete = _detect_domain_signals(target_repo)
+    notes.extend(domain_scan_incomplete)
+    domain_scan_truncated = bool(domain_scan_incomplete)  # True: the scan did not cover everything
 
     top_level_dirs = _collect_top_level_dirs(target_repo)
     readme_title, readme_headings, readme_excerpt = _extract_readme_signals(target_repo)
@@ -552,7 +562,7 @@ def _render_domain_signals(detected: dict[str, Any]) -> str:
     truncated = bool(detected.get("domain_scan_truncated"))
     if not lines and truncated:
         return (
-            "- *(The domain-signal scan stopped early at its entry limit and found no signals in the part it read. "
+            "- *(The domain-signal scan stopped early (entry limit or depth limit) and found no signals in the part it read. "
             "The absence of signals is UNKNOWN, not a negative finding: confirm by hand whether this repository has "
             "browser-test tooling, an eval/benchmark directory or API/schema contract files before proposing or "
             "skipping a domain check.)*"
