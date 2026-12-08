@@ -122,14 +122,14 @@ def _detect_python(target_repo: Path, notes: list[str]) -> tuple[bool, list[list
 
     combined = "\n".join(_read_text_safe(p).lower() for p in manifest_paths)
     cmds: list[list[str]] = []
-    # Portable token: quality_gate.py remaps a leading `python`/`python3` to the
+    # Portable token: the gate remaps a leading `python`/`python3` to the
     # interpreter running the gate (sys.executable), so gates.json works on any OS.
     if _detect_pytest(target_repo, combined):
         cmds.append(["python", "-m", "pytest", "-q"])
         if importlib.util.find_spec("pytest") is None:
             notes.append(
                 "pytest was chosen but the interpreter running init cannot import it; install the project's "
-                "test dependencies into the interpreter that runs the gate (`python3 .verifystack/quality_gate.py`; Windows: `py -3 ...`)."
+                "test dependencies into the interpreter that runs the gate (`python3 .verifystack/scripts/vs.py gate --full`; Windows: `py -3 ...`)."
             )
     elif _has_test_files(target_repo, "test_*.py"):
         if (target_repo / "tests").is_dir() and _has_test_files(target_repo / "tests", "test_*.py"):
@@ -193,6 +193,114 @@ def _detect_node_package(pkg_path: Path, prefix_dir: str | None, notes: list[str
         cmds.append(tsconfig_cmd)
 
     return cmds, raw.lower()
+
+
+DOMAIN_SIGNAL_LABELS: dict[str, str] = {
+    "ui_e2e": "UI / E2E (browser test tooling)",
+    "frontend_ui": "Frontend UI",
+    "eval_benchmark": "Eval / benchmark",
+    "api_schema": "API / schema contracts",
+}
+DOMAIN_SCAN_MAX_DEPTH = 4
+DOMAIN_SCAN_MAX_ENTRIES = 4000
+DOMAIN_EVIDENCE_LIMIT = 4
+# Extra noise directories skipped only by the domain-signal walk (SKIP_DIRS applies as well; dot-dirs are pruned).
+DOMAIN_SCAN_SKIP_DIRS = {"vendor", "coverage", "out", "site-packages", "bower_components"}
+_E2E_CONFIG_RE = re.compile(r"^(?:playwright|cypress|wdio)\.conf(?:ig)?\.(?:[cm]?[jt]s)$|^cypress\.json$", re.IGNORECASE)
+_E2E_DIR_NAMES = {"e2e", "cypress"}
+_EVAL_DIR_NAMES = {"eval", "evals", "evaluation", "evaluations", "benchmark", "benchmarks", "bench"}
+_API_SCHEMA_FILE_RE = re.compile(
+    r"^(?:openapi|swagger)\.(?:ya?ml|json)$|\.(?:graphql|gql)$|\.schema\.json$", re.IGNORECASE
+)
+_UI_FILE_SUFFIXES = (".tsx", ".jsx", ".vue", ".svelte")
+_E2E_PACKAGES = ("@playwright/test", "playwright", "cypress", "puppeteer", "webdriverio")
+_UI_PACKAGES = ("react", "react-dom", "vue", "svelte", "next", "nuxt", "@angular/core", "solid-js", "preact")
+_E2E_SCRIPT_RE = re.compile(r"\b(?:playwright test|cypress run|wdio|puppeteer)\b", re.IGNORECASE)
+_PY_E2E_PACKAGES = ("playwright", "selenium")
+
+
+def _add_evidence(signals: dict[str, list[str]], key: str, evidence: str) -> None:
+    items = signals[key]
+    if evidence not in items and len(items) < DOMAIN_EVIDENCE_LIMIT:
+        items.append(evidence)
+
+
+def _scan_package_domain_signals(target_repo: Path, signals: dict[str, list[str]]) -> None:
+    for rel in ("package.json", "frontend/package.json"):
+        pkg_path = target_repo / rel
+        if not pkg_path.is_file():
+            continue
+        try:
+            pkg = json.loads(_read_text_safe(pkg_path))
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(pkg, dict):
+            continue
+        scripts = pkg.get("scripts") if isinstance(pkg.get("scripts"), dict) else {}
+        for name, value in scripts.items():
+            if "e2e" in str(name).lower() or _E2E_SCRIPT_RE.search(str(value)):
+                _add_evidence(signals, "ui_e2e", f"{rel} script {name}")
+        deps: dict[str, Any] = {}
+        for section in ("dependencies", "devDependencies"):
+            if isinstance(pkg.get(section), dict):
+                deps.update(pkg[section])
+        for dep in _E2E_PACKAGES:
+            if dep in deps:
+                _add_evidence(signals, "ui_e2e", f"{rel} dependency {dep}")
+        for dep in _UI_PACKAGES:
+            if dep in deps:
+                _add_evidence(signals, "frontend_ui", f"{rel} dependency {dep}")
+
+
+def _scan_python_domain_signals(target_repo: Path, signals: dict[str, list[str]]) -> None:
+    manifests = [target_repo / "pyproject.toml", *sorted(target_repo.glob("requirements*.txt"))]
+    for path in manifests:
+        if not path.is_file():
+            continue
+        text = _read_text_safe(path).lower()
+        for dep in _PY_E2E_PACKAGES:
+            if re.search(rf"(?<!\w){re.escape(dep)}(?!\w)", text):
+                _add_evidence(signals, "ui_e2e", f"{path.name} mentions {dep}")
+
+
+def _detect_domain_signals(target_repo: Path) -> tuple[dict[str, list[str]], bool]:
+    """Fact-based domain-verification signals (no guessing); returns (signals, scan_truncated).
+
+    Bounded: depth <= DOMAIN_SCAN_MAX_DEPTH, at most DOMAIN_SCAN_MAX_ENTRIES visited entries, dot-directories
+    and dependency/build directories pruned, sorted traversal so the result is deterministic. Each signal lists
+    at most DOMAIN_EVIDENCE_LIMIT evidence strings (repository-relative paths or manifest keys)."""
+    signals: dict[str, list[str]] = {key: [] for key in DOMAIN_SIGNAL_LABELS}
+    visited = 0
+    truncated = False
+    skip = SKIP_DIRS | DOMAIN_SCAN_SKIP_DIRS
+    for dirpath, dirnames, filenames in os.walk(target_repo):
+        rel_dir = Path(dirpath).relative_to(target_repo)
+        depth = len(rel_dir.parts)
+        dirnames[:] = sorted(d for d in dirnames if d not in skip and not d.startswith("."))
+        if depth >= DOMAIN_SCAN_MAX_DEPTH:
+            dirnames[:] = []
+        for name in dirnames:
+            visited += 1
+            rel = (rel_dir / name).as_posix()
+            if name.lower() in _E2E_DIR_NAMES:
+                _add_evidence(signals, "ui_e2e", f"{rel}/")
+            elif name.lower() in _EVAL_DIR_NAMES:
+                _add_evidence(signals, "eval_benchmark", f"{rel}/")
+        for name in sorted(filenames):
+            visited += 1
+            rel = (rel_dir / name).as_posix()
+            if _E2E_CONFIG_RE.search(name):
+                _add_evidence(signals, "ui_e2e", rel)
+            if _API_SCHEMA_FILE_RE.search(name):
+                _add_evidence(signals, "api_schema", rel)
+            if name.lower().endswith(_UI_FILE_SUFFIXES):
+                _add_evidence(signals, "frontend_ui", rel)
+        if visited >= DOMAIN_SCAN_MAX_ENTRIES:
+            truncated = True
+            break
+    _scan_package_domain_signals(target_repo, signals)
+    _scan_python_domain_signals(target_repo, signals)
+    return signals, truncated
 
 
 VALID_TIERS = ("full", "light")
@@ -375,6 +483,12 @@ def detect_repository_profile(target_repo: Path) -> dict[str, Any]:
     if git_remote is False:
         notes.append(NO_REMOTE_NOTE)
 
+    domain_signals, domain_scan_truncated = _detect_domain_signals(target_repo)
+    if domain_scan_truncated:
+        notes.append(
+            f"Domain-signal scan stopped after {DOMAIN_SCAN_MAX_ENTRIES} entries; the signals below may be incomplete."
+        )
+
     top_level_dirs = _collect_top_level_dirs(target_repo)
     readme_title, readme_headings, readme_excerpt = _extract_readme_signals(target_repo)
 
@@ -391,7 +505,77 @@ def detect_repository_profile(target_repo: Path) -> dict[str, Any]:
         "existing_governance": existing_governance,
         "notes": notes,
         "git_remote": git_remote,
+        "domain_signals": domain_signals,
+        "domain_scan_truncated": domain_scan_truncated,
     }
+
+
+DOMAIN_CHECK_PROPOSALS: dict[str, str] = {
+    "ui_e2e": "a headless E2E of ONE main user flow that also asserts zero console errors and zero failed HTTP requests",
+    "frontend_ui": "a headless E2E of ONE main user flow that also asserts zero console errors and zero failed HTTP requests",
+    "eval_benchmark": "a baseline regression (current metric vs the recorded baseline, with a tolerance) plus a runtime budget gate",
+    "api_schema": "schema compatibility (no breaking change vs the previous schema) or an invariant test over the contract",
+}
+
+GATES_TIER_EXAMPLE = {
+    "quality_gate_commands": [
+        {"command": ["python", "-m", "ruff", "check", "{changed}"], "tier": "fast", "changed_glob": ["*.py"]},
+        {"command": ["python", "-m", "pytest", "-q"], "tier": "full"},
+        {"command": ["node", "scripts/e2e-main-flow.mjs"], "tier": "full", "kind": "e2e"},
+        {"command": ["python", "scripts/baseline_regression.py"], "tier": "full", "kind": "quality_gate"},
+    ]
+}
+
+
+def _render_domain_signals(detected: dict[str, Any]) -> str:
+    signals = detected.get("domain_signals") or {}
+    lines: list[str] = []
+    seen_proposals: set[str] = set()
+    for key, label in DOMAIN_SIGNAL_LABELS.items():
+        evidence = signals.get(key) or []
+        if not evidence:
+            continue
+        lines.append(f"- **{label}** (observed): " + ", ".join(f"`{item}`" for item in evidence))
+        proposal = DOMAIN_CHECK_PROPOSALS[key]
+        if proposal not in seen_proposals:
+            seen_proposals.add(proposal)
+            lines.append(f"  - Candidate missing check to propose in Q3 (a proposal, not a finding): {proposal}.")
+    if not lines:
+        return (
+            "- *(No domain-verification signals detected: no browser-test tooling, eval/benchmark directory, "
+            "or API/schema contract file.)* For a brand-new repository, skip the domain check on day 1 and "
+            "record only the growth trigger (\"add it at the first major feature\")."
+        )
+    if detected.get("domain_scan_truncated"):
+        lines.append("- *(The scan was bounded and stopped early; signals may be incomplete.)*")
+    return "\n".join(lines)
+
+
+def _render_tier_config_section() -> str:
+    entries = ",\n".join("    " + json.dumps(entry) for entry in GATES_TIER_EXAMPLE["quality_gate_commands"])
+    example = '{\n  "quality_gate_commands": [\n' + entries + "\n  ]\n}"
+    return f"""## 4. Two-Tier Layer 1 Config Examples (`tier`, `changed_glob`, `kind`)
+Illustrative only: replace the commands with this repository's real ones. Nothing here is written for you.
+
+```json
+{example}
+```
+
+- `tier: "fast"` runs on every commit over the staged scope (`vs gate --fast`); an entry with `changed_glob` runs only when a staged path matches, and `{{changed}}` expands to the matching paths. Keep fast entries to seconds.
+- `tier: "full"` (the default for a plain entry) runs once on the final patch in `vs gate --full`, which runs every entry; put heavy checks here.
+- `kind` is an optional label: `test`, `e2e`, `quality_gate` or `check` (anything else is a FAIL). It does NOT switch the zero-test guard off: a recognised runner (`pytest`, `python -m unittest`) that executes 0 tests always fails, whatever `kind` says; only `allow_zero_tests` opts out. For a custom command (for example a headless browser script) `kind` just says what it is.
+- Day 1 must not force heavy checks that would run with nothing to test: add a domain check only after the user approves ONE minimal check (or skips it).
+"""
+
+
+def _render_run_section() -> str:
+    return """## 5. Run the Gates
+```text
+python3 .verifystack/scripts/vs.py gate --fast    # staged changes: secret/bypass/test-weakening scans + fast entries
+python3 .verifystack/scripts/vs.py gate --full    # clean tree: static scans + every entry; writes .verifystack/run/<patch-id>/layer1.json
+```
+(Windows: `py -3 .verifystack\\scripts\\vs.py gate --fast` / `--full`.) With no scope flag, `.verifystack/gates.json` decides the scope; add `--base <ref>` or `--staged` when it cannot be resolved (exit 3). Exit codes: 0 PASS, 1 FAIL, 2 INCONCLUSIVE, 3 configuration error.
+"""
 
 
 def render_onboarding_brief(
@@ -415,6 +599,9 @@ def render_onboarding_brief(
     gov_md = "\n".join(f"- `{g}`" for g in detected["existing_governance"]) or "- *(None yet — create `AGENTS.md` and seed `D-001`)*"
     notes_md = "\n".join(f"- {n}" for n in detected["notes"]) if detected["notes"] else "- None"
     gates_json_preview = json.dumps(starter_gates(detected), indent=2)
+    domain_md = _render_domain_signals(detected)
+    tier_config_md = _render_tier_config_section()
+    run_md = _render_run_section()
 
     replay = replay_execution or {}
     replay_mode = replay.get("mode", "tool_agnostic_worktree_loop")
@@ -432,10 +619,12 @@ def render_onboarding_brief(
   - Fallback: {replay_fallback}
 - **AI Action During Onboarding**: Inspect this repo factually, propose candidate `D-001` invariants + starter Layer 1 checks, and initialize `.verifystack/eval-benchmark.md` from `.verifystack/templates/eval-benchmark.template.md` with `Status: Deferred (Light Tier)` and clear graduation triggers."""
         prompt_tail = (
-            "Confirm Light Mode (or switch to Full Mode if requested), propose top domain failure modes and `D-001` invariants "
-            "from this codebase, then configure root `AGENTS.md` (<= 90 lines), `docs/decisions/decision-ledger.md`, "
+            "Confirm Light Mode (or switch to Full Mode if requested), propose top domain failure modes and initial rules "
+            "from this codebase, design a fast/full Layer 1 split with at most one approved minimal domain check (or an explicit skip), "
+            "then configure root `AGENTS.md` (<= 90 lines), `docs/decisions/decision-ledger.md`, "
             "`.verifystack/gates.json`, and a Deferred `.verifystack/eval-benchmark.md` without overwriting my existing work, "
-            "and verify with `python3 .verifystack/quality_gate.py --repo-root .` (Windows: `py -3 .verifystack/quality_gate.py --repo-root .`)."
+            "and verify with `python3 .verifystack/scripts/vs.py gate --fast` and `python3 .verifystack/scripts/vs.py gate --full` "
+            "(Windows: `py -3 .verifystack\\scripts\\vs.py ...`)."
         )
     else:
         section_2_md = f"""## 2. AI-Proposed Offline Replay Benchmark (`trace-eval` Mode B, N = 10–15 Trials)
@@ -447,10 +636,12 @@ def render_onboarding_brief(
   - Fallback: {replay_fallback}
 - **Output Artifact**: Save the user-approved benchmark plan to `.verifystack/eval-benchmark.md` using `.verifystack/templates/eval-benchmark.template.md` (agent-visible tasks only; scoring commands and thresholds go to a grader directory OUTSIDE the repository, passed as `--grader-dir`)."""
         prompt_tail = (
-            "Interview me briefly (3–5 questions, starting with a Light vs Full tier choice and your AI-drafted domain failure modes "
-            "+ `N = 10–15` replay scenarios), then tailor root `AGENTS.md` (<= 90 lines), `docs/decisions/decision-ledger.md`, "
+            "Interview me briefly (4 questions: Light vs Full tier, your AI-drafted domain failure modes and initial rules, "
+            "a fast/full Layer 1 split with at most one approved minimal domain check (or an explicit skip), "
+            "and `N = 10–15` replay scenarios), then tailor root `AGENTS.md` (<= 90 lines), `docs/decisions/decision-ledger.md`, "
             "`.verifystack/gates.json`, and `.verifystack/eval-benchmark.md` without overwriting my existing work, "
-            "and verify everything with `python3 .verifystack/quality_gate.py --repo-root .` (Windows: `py -3 .verifystack/quality_gate.py --repo-root .`)."
+            "and verify everything with `python3 .verifystack/scripts/vs.py gate --fast` and `python3 .verifystack/scripts/vs.py gate --full` "
+            "(Windows: `py -3 .verifystack\\scripts\\vs.py ...`)."
         )
 
     return f"""# verifystack Onboarding Brief (`{detected["repo_name"]}`)
@@ -471,6 +662,9 @@ def render_onboarding_brief(
 ### Candidate Layer 1 Verification Commands
 {cmds_md}
 
+### Detected Domain Verification Signals
+{domain_md}
+
 ### Candidate Shared Hub Contracts
 {hubs_md}
 
@@ -487,7 +681,9 @@ def render_onboarding_brief(
 {gates_json_preview}
 ```
 
-## 4. Next Step — Copy-Paste into Your AI Coding Agent
+{tier_config_md}
+{run_md}
+## 6. Next Step — Copy-Paste into Your AI Coding Agent
 Open your preferred AI coding agent in `{target_repo.name}` and send:
 
 ```text
