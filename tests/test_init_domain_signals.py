@@ -132,8 +132,34 @@ class DomainSignalDetectionTests(DomainCase):
         with mock.patch.object(init_project, "DOMAIN_SCAN_MAX_ENTRIES", 10):
             detected = detect_repository_profile(self.repo)
         self.assertTrue(detected["domain_scan_truncated"])
+        self.assertEqual(detected["domain_signals"]["api_schema"], [], "zz/openapi.yaml lies beyond the entry limit")
         self.assertTrue(any("Domain-signal scan stopped" in n for n in detected["notes"]), detected["notes"])
-        self.assertFalse(detect_repository_profile(self.repo)["domain_scan_truncated"])
+        full = detect_repository_profile(self.repo)
+        self.assertFalse(full["domain_scan_truncated"])
+        self.assertEqual(full["domain_signals"]["api_schema"], ["zz/openapi.yaml"])
+
+    def test_entry_limit_is_enforced_per_entry_within_one_directory(self) -> None:
+        for idx in range(50):
+            self.touch(f"a{idx:02d}.txt")
+        self.touch("z.graphql")  # the 51st file, sorted last
+        with mock.patch.object(init_project, "DOMAIN_SCAN_MAX_ENTRIES", 5):
+            detected = detect_repository_profile(self.repo)
+        self.assertTrue(detected["domain_scan_truncated"])
+        self.assertEqual(detected["domain_signals"]["api_schema"], [])
+        self.assertEqual(
+            detect_repository_profile(self.repo)["domain_signals"]["api_schema"], ["z.graphql"]
+        )
+
+    def test_scan_ending_exactly_at_the_limit_is_not_truncated(self) -> None:
+        self.touch("api/openapi.yaml")  # two entries: the directory and the file
+        with mock.patch.object(init_project, "DOMAIN_SCAN_MAX_ENTRIES", 2):
+            detected = detect_repository_profile(self.repo)
+        self.assertFalse(detected["domain_scan_truncated"])
+        self.assertEqual(detected["domain_signals"]["api_schema"], ["api/openapi.yaml"])
+        with mock.patch.object(init_project, "DOMAIN_SCAN_MAX_ENTRIES", 1):
+            short = detect_repository_profile(self.repo)
+        self.assertTrue(short["domain_scan_truncated"])
+        self.assertEqual(short["domain_signals"]["api_schema"], [])
 
     def test_detection_is_read_only_and_deterministic(self) -> None:
         self.touch("evals/a.json")
@@ -169,6 +195,27 @@ class OnboardingBriefTests(DomainCase):
         self.assertIn("No domain-verification signals detected", brief)
         self.assertIn("growth trigger", brief)
 
+    def test_truncated_scan_without_signals_is_unknown_not_a_negative_finding(self) -> None:
+        for idx in range(20):
+            self.touch(f"pkg/f{idx:02d}.txt")
+        with mock.patch.object(init_project, "DOMAIN_SCAN_MAX_ENTRIES", 5):
+            brief = self.brief()
+        self.assertIn("### Detected Domain Verification Signals", brief)
+        self.assertIn("stopped early", brief)
+        self.assertIn("UNKNOWN", brief)
+        self.assertIn("confirm by hand", brief)
+        self.assertNotIn("No domain-verification signals detected", brief)
+        self.assertNotIn("skip the domain check on day 1", brief)
+
+    def test_truncated_scan_with_signals_keeps_the_incomplete_warning(self) -> None:
+        self.touch("a/openapi.yaml")
+        for idx in range(20):
+            self.touch(f"pkg/f{idx:02d}.txt")
+        with mock.patch.object(init_project, "DOMAIN_SCAN_MAX_ENTRIES", 6):
+            brief = self.brief()
+        self.assertIn("`a/openapi.yaml`", brief)
+        self.assertIn("signals may be incomplete", brief)
+
     def test_brief_has_tier_config_examples_that_the_gate_accepts(self) -> None:
         brief = self.brief()
         self.assertIn("## 4. Two-Tier Layer 1 Config Examples", brief)
@@ -185,6 +232,7 @@ class OnboardingBriefTests(DomainCase):
         self.assertTrue(any("changed_glob" in e for e in entries))
         self.assertEqual({e["kind"] for e in entries if "kind" in e}, {"e2e", "quality_gate"})
         self.assertIn("does NOT switch the zero-test guard off", brief)
+        self.assertIn("a shell wrapper that runs pytest inside can pass with 0 tests", brief)
 
     def test_brief_run_instructions_use_vs_gate_not_the_old_quality_gate_flag(self) -> None:
         for tier in ("full", "light"):
@@ -242,6 +290,20 @@ class OnboardingPromptTests(unittest.TestCase):
         self.assertNotIn("--static-only", self.text)
         self.assertNotIn("quality_gate.py", self.text.replace("quality_gate.template.py", ""))
         self.assertNotIn("[[...], ...]", self.text)  # the flat-array gates.json format is gone
+
+    def test_prompt_puts_test_runners_directly_in_argv(self) -> None:
+        self.assertIn('put the runner directly in the `gates.json` argv', self.text)
+        self.assertIn('["python", "-m", "pytest", "tests/e2e"]', self.text)
+        self.assertIn("NOT guarded", self.text)
+
+    def test_prompt_phase4_scope_sequence_and_exit2_handling(self) -> None:
+        phase4 = self.text[self.text.index("## Phase 4"):]
+        self.assertIn("git add -A", phase4)
+        self.assertIn("vs gate --full --staged", phase4)  # verify a range-scope repo before committing
+        self.assertIn("verdict.enforce_at", phase4)
+        self.assertIn("On exit 2", phase4)
+        self.assertIn("Never commit on your own", phase4)
+        self.assertIn("approval", phase4)
 
     def test_prompt_entry_keys_match_the_gate(self) -> None:
         keys = ", ".join(f"`{k}`" for k in ("command", "tier", "changed_glob", "kind", "allow_zero_tests"))

@@ -268,7 +268,9 @@ def _detect_domain_signals(target_repo: Path) -> tuple[dict[str, list[str]], boo
 
     Bounded: depth <= DOMAIN_SCAN_MAX_DEPTH, at most DOMAIN_SCAN_MAX_ENTRIES visited entries, dot-directories
     and dependency/build directories pruned, sorted traversal so the result is deterministic. Each signal lists
-    at most DOMAIN_EVIDENCE_LIMIT evidence strings (repository-relative paths or manifest keys)."""
+    at most DOMAIN_EVIDENCE_LIMIT evidence strings (repository-relative paths or manifest keys). The entry limit
+    is enforced per entry; ``scan_truncated`` is True only when an entry was left unvisited (a scan that ends
+    exactly at the limit is complete)."""
     signals: dict[str, list[str]] = {key: [] for key in DOMAIN_SIGNAL_LABELS}
     visited = 0
     truncated = False
@@ -280,13 +282,21 @@ def _detect_domain_signals(target_repo: Path) -> tuple[dict[str, list[str]], boo
         if depth >= DOMAIN_SCAN_MAX_DEPTH:
             dirnames[:] = []
         for name in dirnames:
+            if visited >= DOMAIN_SCAN_MAX_ENTRIES:  # an entry remains unvisited: the scan is incomplete
+                truncated = True
+                break
             visited += 1
             rel = (rel_dir / name).as_posix()
             if name.lower() in _E2E_DIR_NAMES:
                 _add_evidence(signals, "ui_e2e", f"{rel}/")
             elif name.lower() in _EVAL_DIR_NAMES:
                 _add_evidence(signals, "eval_benchmark", f"{rel}/")
+        if truncated:
+            break
         for name in sorted(filenames):
+            if visited >= DOMAIN_SCAN_MAX_ENTRIES:
+                truncated = True
+                break
             visited += 1
             rel = (rel_dir / name).as_posix()
             if _E2E_CONFIG_RE.search(name):
@@ -295,8 +305,7 @@ def _detect_domain_signals(target_repo: Path) -> tuple[dict[str, list[str]], boo
                 _add_evidence(signals, "api_schema", rel)
             if name.lower().endswith(_UI_FILE_SUFFIXES):
                 _add_evidence(signals, "frontend_ui", rel)
-        if visited >= DOMAIN_SCAN_MAX_ENTRIES:
-            truncated = True
+        if truncated:
             break
     _scan_package_domain_signals(target_repo, signals)
     _scan_python_domain_signals(target_repo, signals)
@@ -540,13 +549,21 @@ def _render_domain_signals(detected: dict[str, Any]) -> str:
         if proposal not in seen_proposals:
             seen_proposals.add(proposal)
             lines.append(f"  - Candidate missing check to propose in Q3 (a proposal, not a finding): {proposal}.")
+    truncated = bool(detected.get("domain_scan_truncated"))
+    if not lines and truncated:
+        return (
+            "- *(The domain-signal scan stopped early at its entry limit and found no signals in the part it read. "
+            "The absence of signals is UNKNOWN, not a negative finding: confirm by hand whether this repository has "
+            "browser-test tooling, an eval/benchmark directory or API/schema contract files before proposing or "
+            "skipping a domain check.)*"
+        )
     if not lines:
         return (
             "- *(No domain-verification signals detected: no browser-test tooling, eval/benchmark directory, "
             "or API/schema contract file.)* For a brand-new repository, skip the domain check on day 1 and "
             "record only the growth trigger (\"add it at the first major feature\")."
         )
-    if detected.get("domain_scan_truncated"):
+    if truncated:
         lines.append("- *(The scan was bounded and stopped early; signals may be incomplete.)*")
     return "\n".join(lines)
 
@@ -563,7 +580,7 @@ Illustrative only: replace the commands with this repository's real ones. Nothin
 
 - `tier: "fast"` runs on every commit over the staged scope (`vs gate --fast`); an entry with `changed_glob` runs only when a staged path matches, and `{{changed}}` expands to the matching paths. Keep fast entries to seconds.
 - `tier: "full"` (the default for a plain entry) runs once on the final patch in `vs gate --full`, which runs every entry; put heavy checks here.
-- `kind` is an optional label: `test`, `e2e`, `quality_gate` or `check` (anything else is a FAIL). It does NOT switch the zero-test guard off: a recognised runner (`pytest`, `python -m unittest`) that executes 0 tests always fails, whatever `kind` says; only `allow_zero_tests` opts out. For a custom command (for example a headless browser script) `kind` just says what it is.
+- `kind` is an optional label: `test`, `e2e`, `quality_gate` or `check` (anything else is a FAIL). It does NOT switch the zero-test guard off: a recognised runner (`pytest`, `python -m unittest`) that executes 0 tests always fails, whatever `kind` says; only `allow_zero_tests` opts out. For a custom command (for example a headless browser script) `kind` just says what it is and the zero-test guard is not applied to it: a shell wrapper that runs pytest inside can pass with 0 tests, so put a pytest or unittest check directly in the argv (for example `["python", "-m", "pytest", "tests/e2e"]`).
 - Day 1 must not force heavy checks that would run with nothing to test: add a domain check only after the user approves ONE minimal check (or skips it).
 """
 
@@ -574,7 +591,7 @@ def _render_run_section() -> str:
 python3 .verifystack/scripts/vs.py gate --fast    # staged changes: secret/bypass/test-weakening scans + fast entries
 python3 .verifystack/scripts/vs.py gate --full    # clean tree: static scans + every entry; writes .verifystack/run/<patch-id>/layer1.json
 ```
-(Windows: `py -3 .verifystack\\scripts\\vs.py gate --fast` / `--full`.) With no scope flag, `.verifystack/gates.json` decides the scope; add `--base <ref>` or `--staged` when it cannot be resolved (exit 3). Exit codes: 0 PASS, 1 FAIL, 2 INCONCLUSIVE, 3 configuration error.
+(Windows: `py -3 .verifystack\\scripts\\vs.py gate --fast` / `--full`.) With no scope flag, `.verifystack/gates.json` decides the scope; add `--base <ref>` or `--staged` when it cannot be resolved (exit 3). Exit codes: 0 PASS, 1 FAIL, 2 INCONCLUSIVE, 3 configuration error. On exit 2 for a dirty tree, stage the missing files (staged scope) or commit with the user's approval or stash (range scope); never commit on your own.
 """
 
 
