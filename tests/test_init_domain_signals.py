@@ -184,6 +184,41 @@ class DomainSignalDetectionTests(DomainCase):
         detected = detect_repository_profile(self.repo)
         self.assertFalse(detected["domain_scan_truncated"], detected["notes"])
 
+    def test_unreadable_directory_marks_the_scan_incomplete(self) -> None:
+        self.touch("README.md")
+        self.touch("api/openapi.yaml")
+        real_walk = init_project.os.walk
+
+        def walk_with_error(top, *args, **kwargs):  # simulate a directory whose listing fails (portable, no chmod)
+            onerror = kwargs.get("onerror")
+            for dirpath, dirnames, filenames in real_walk(top, *args, **kwargs):
+                if "api" in dirnames:
+                    dirnames.remove("api")
+                    if onerror is not None:
+                        onerror(PermissionError(13, "Permission denied", str(Path(dirpath) / "api")))
+                yield dirpath, dirnames, filenames
+
+        with mock.patch.object(init_project.os, "walk", walk_with_error):
+            detected = detect_repository_profile(self.repo)
+        self.assertTrue(detected["domain_scan_truncated"])
+        self.assertTrue(any("could not read" in n for n in detected["notes"]), detected["notes"])
+        self.assertEqual(detected["domain_signals"]["api_schema"], [])
+
+    @unittest.skipUnless(hasattr(__import__("os"), "symlink"), "symlinks unavailable")
+    def test_symlinked_directory_marks_the_scan_incomplete(self) -> None:
+        outside = Path(self._tmp.name) / "outside"
+        (outside).mkdir()
+        (outside / "openapi.yaml").write_text("", encoding="utf-8")
+        self.touch("README.md")
+        try:
+            (self.repo / "api").symlink_to(outside, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("cannot create a directory symlink here")
+        detected = detect_repository_profile(self.repo)
+        self.assertTrue(detected["domain_scan_truncated"])
+        self.assertTrue(any("did not follow" in n and "api" in n for n in detected["notes"]), detected["notes"])
+        self.assertEqual(detected["domain_signals"]["api_schema"], [])
+
     def test_detection_is_read_only_and_deterministic(self) -> None:
         self.touch("evals/a.json")
         self.touch("api/openapi.yaml")

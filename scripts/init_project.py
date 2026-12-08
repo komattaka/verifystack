@@ -271,17 +271,30 @@ def _detect_domain_signals(target_repo: Path) -> tuple[dict[str, list[str]], lis
     at most DOMAIN_EVIDENCE_LIMIT evidence strings (repository-relative paths or manifest keys). The entry limit
     is enforced per entry. ``incomplete_reasons`` is empty only when the scan really covered everything: it names
     the entry limit (an entry was left unvisited; ending exactly at the limit is complete) and the depth bound (a
-    non-skipped directory below it was not entered). Pruning dot-directories and skip-listed dependency/build
-    directories is not incompleteness. Missing evidence is never reported as a negative finding."""
+    non-skipped directory below it was not entered), unreadable directories (listing failed), and symlinked
+    directories (never followed). Pruning dot-directories and skip-listed dependency/build directories is not
+    incompleteness. Missing evidence is never reported as a negative finding."""
     signals: dict[str, list[str]] = {key: [] for key in DOMAIN_SIGNAL_LABELS}
     visited = 0
     truncated = False
     depth_pruned = False
+    unreadable: list[str] = []
+    symlinked: list[str] = []
     skip = SKIP_DIRS | DOMAIN_SCAN_SKIP_DIRS
-    for dirpath, dirnames, filenames in os.walk(target_repo):
+
+    def _on_walk_error(err: OSError) -> None:
+        unreadable.append(str(err.filename) if err.filename is not None else "?")
+
+    for dirpath, dirnames, filenames in os.walk(target_repo, onerror=_on_walk_error):
         rel_dir = Path(dirpath).relative_to(target_repo)
         depth = len(rel_dir.parts)
-        dirnames[:] = sorted(d for d in dirnames if d not in skip and not d.startswith("."))
+        kept = []
+        for d in sorted(d for d in dirnames if d not in skip and not d.startswith(".")):
+            if os.path.islink(os.path.join(dirpath, d)):  # os.walk never follows it: its contents are unseen
+                symlinked.append((rel_dir / d).as_posix())
+            else:
+                kept.append(d)
+        dirnames[:] = kept
         if depth >= DOMAIN_SCAN_MAX_DEPTH:
             if dirnames:  # only non-skipped directories are left here, so something real was not entered
                 depth_pruned = True
@@ -320,6 +333,15 @@ def _detect_domain_signals(target_repo: Path) -> tuple[dict[str, list[str]], lis
     if depth_pruned:
         reasons.append(
             f"Domain-signal scan did not descend below depth {DOMAIN_SCAN_MAX_DEPTH}; the signals below may be incomplete."
+        )
+    if unreadable:
+        reasons.append(
+            f"Domain-signal scan could not read {len(unreadable)} director(y/ies); the signals below may be incomplete."
+        )
+    if symlinked:
+        reasons.append(
+            f"Domain-signal scan did not follow {len(symlinked)} symlinked director(y/ies) "
+            f"(e.g. {symlinked[0]}); the signals below may be incomplete."
         )
     return signals, reasons
 
