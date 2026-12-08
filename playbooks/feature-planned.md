@@ -27,6 +27,7 @@ Multi-module features, shared hub contract edits (schemas, global types, API con
 
 ## Exit Gate
 - All plan Completion Gates verified **Measured**, Decision Ledger updated if a new human decision (`D-XXX`) was made, and [ship.md](ship.md) passes.
+- When the change introduces a new major user flow, an external contract, or a quantitative quality metric, confirm the matching E2E or domain Quality Gate (`tier: "full"`, `kind: "e2e"` or `"quality_gate"` in `.verifystack/gates.json`) or a D16 scoped check was added or updated.
 
 ## Stop Conditions
 - Any plan Stop Condition triggers, 2 consecutive gate failures occur, or new design decisions outside the plan arise.
