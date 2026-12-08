@@ -234,23 +234,24 @@ class EntryKindTests(GateCase):
         self.assertIn("unknown kind", out_fast)
         rc_full, out_full, _ = self.vs(repo, "gate", "--full", "--base", "HEAD~1")
         self.assertEqual(rc_full, gates.EXIT_FAIL, out_full)
+        self.assertIn("unknown kind", out_full)
 
     def test_custom_e2e_script_has_no_unrecognised_runner_note(self) -> None:
         res = self.run_kind_entry([PY, "-c", "pass"], "e2e")
         self.assertTrue(res.passed, res.detail)
         self.assertNotIn("unrecognised runner", res.detail)
-        self.assertIn("kind=e2e", res.detail)
+        self.assertIn("kind=e2e (zero-test guard not applied)", res.detail)
 
     def test_custom_quality_gate_script_has_no_unrecognised_runner_note(self) -> None:
         res = self.run_kind_entry([PY, "-c", "pass"], "quality_gate")
         self.assertTrue(res.passed, res.detail)
         self.assertNotIn("unrecognised runner", res.detail)
-        self.assertIn("kind=quality_gate", res.detail)
+        self.assertIn("kind=quality_gate (zero-test guard not applied)", res.detail)
 
     def test_custom_check_script_has_no_unrecognised_runner_note(self) -> None:
         res = self.run_kind_entry([PY, "-c", "pass"], "check")
         self.assertNotIn("unrecognised runner", res.detail)
-        self.assertIn("kind=check", res.detail)
+        self.assertIn("kind=check (zero-test guard not applied)", res.detail)
 
     def test_custom_command_without_kind_keeps_unrecognised_runner_note(self) -> None:
         res = self.run_kind_entry([PY, "-c", "pass"], None)
@@ -310,7 +311,6 @@ class EntryKindTests(GateCase):
         self.assertIn("allowed by allow_zero_tests", res.detail)
 
     def test_kind_e2e_in_a_full_gate_run_cannot_hide_a_zero_test_runner(self) -> None:
-        (self.root / "empty").mkdir()
         repo = self.make_repo(
             {"quality_gate_commands": [{"command": [PY, "-m", "unittest", "discover", "-s", "empty"], "kind": "e2e"}]}
         )
