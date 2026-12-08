@@ -291,7 +291,13 @@ def _detect_domain_signals(target_repo: Path) -> tuple[dict[str, list[str]], lis
         kept = []
         for d in sorted(d for d in dirnames if d not in skip and not d.startswith(".")):
             if os.path.islink(os.path.join(dirpath, d)):  # os.walk never follows it: its contents are unseen
-                symlinked.append((rel_dir / d).as_posix())
+                rel_link = (rel_dir / d).as_posix()
+                symlinked.append(rel_link)
+                # the entry's own name is still an observed fact, even though its contents are not
+                if d.lower() in _E2E_DIR_NAMES:
+                    _add_evidence(signals, "ui_e2e", f"{rel_link}/ (symlink)")
+                elif d.lower() in _EVAL_DIR_NAMES:
+                    _add_evidence(signals, "eval_benchmark", f"{rel_link}/ (symlink)")
             else:
                 kept.append(d)
         dirnames[:] = kept
@@ -584,7 +590,8 @@ def _render_domain_signals(detected: dict[str, Any]) -> str:
     truncated = bool(detected.get("domain_scan_truncated"))
     if not lines and truncated:
         return (
-            "- *(The domain-signal scan stopped early (entry limit or depth limit) and found no signals in the part it read. "
+            "- *(The domain-signal scan was incomplete (see Notes for the reason: entry or depth limit, unreadable or "
+            "symlinked directories) and found no signals in the part it read. "
             "The absence of signals is UNKNOWN, not a negative finding: confirm by hand whether this repository has "
             "browser-test tooling, an eval/benchmark directory or API/schema contract files before proposing or "
             "skipping a domain check.)*"
@@ -596,7 +603,7 @@ def _render_domain_signals(detected: dict[str, Any]) -> str:
             "record only the growth trigger (\"add it at the first major feature\")."
         )
     if truncated:
-        lines.append("- *(The scan was bounded and stopped early; signals may be incomplete.)*")
+        lines.append("- *(The scan was incomplete (see Notes for the reason); signals may be incomplete.)*")
     return "\n".join(lines)
 
 

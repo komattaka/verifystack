@@ -219,6 +219,19 @@ class DomainSignalDetectionTests(DomainCase):
         self.assertTrue(any("did not follow" in n and "api" in n for n in detected["notes"]), detected["notes"])
         self.assertEqual(detected["domain_signals"]["api_schema"], [])
 
+    @unittest.skipUnless(hasattr(__import__("os"), "symlink"), "symlinks unavailable")
+    def test_symlinked_directory_name_is_still_evidence(self) -> None:
+        outside = Path(self._tmp.name) / "shared-evals"
+        outside.mkdir()
+        self.touch("README.md")
+        try:
+            (self.repo / "evals").symlink_to(outside, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("cannot create a directory symlink here")
+        detected = detect_repository_profile(self.repo)
+        self.assertEqual(detected["domain_signals"]["eval_benchmark"], ["evals/ (symlink)"])
+        self.assertTrue(detected["domain_scan_truncated"])  # its contents were still not read
+
     def test_detection_is_read_only_and_deterministic(self) -> None:
         self.touch("evals/a.json")
         self.touch("api/openapi.yaml")
@@ -259,7 +272,8 @@ class OnboardingBriefTests(DomainCase):
         with mock.patch.object(init_project, "DOMAIN_SCAN_MAX_ENTRIES", 5):
             brief = self.brief()
         self.assertIn("### Detected Domain Verification Signals", brief)
-        self.assertIn("stopped early", brief)
+        self.assertIn("was incomplete", brief)
+        self.assertIn("stopped after 5 entries", brief)  # the Notes section names the actual reason
         self.assertIn("UNKNOWN", brief)
         self.assertIn("confirm by hand", brief)
         self.assertNotIn("No domain-verification signals detected", brief)
