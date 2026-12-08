@@ -161,6 +161,29 @@ class DomainSignalDetectionTests(DomainCase):
         self.assertTrue(short["domain_scan_truncated"])
         self.assertEqual(short["domain_signals"]["api_schema"], [])
 
+    def test_directory_below_the_depth_bound_marks_the_scan_incomplete(self) -> None:
+        self.touch("a/b/c/d/e/openapi.yaml")  # a directory at depth 5 is never entered
+        detected = detect_repository_profile(self.repo)
+        self.assertTrue(detected["domain_scan_truncated"])
+        self.assertTrue(any("did not descend below depth" in n for n in detected["notes"]), detected["notes"])
+        self.assertEqual(detected["domain_signals"]["api_schema"], [])
+
+    def test_shallow_repository_is_reported_complete(self) -> None:
+        self.touch("src/app/main.py")
+        self.touch("a/b/c/d/leaf.txt")  # files at depth 4 are read; only unentered directories matter
+        self.touch("api/openapi.yaml")
+        detected = detect_repository_profile(self.repo)
+        self.assertFalse(detected["domain_scan_truncated"])
+        self.assertFalse(any("Domain-signal scan" in n for n in detected["notes"]), detected["notes"])
+
+    def test_skipped_directories_do_not_make_the_scan_incomplete(self) -> None:
+        for rel in ("a/b/c/d/node_modules/x.js", "a/b/c/d/.git/HEAD", "a/b/c/d/vendor/lib.go", "a/b/c/d/__pycache__/m.pyc"):
+            self.touch(rel)
+        self.touch("node_modules/pkg/deep/er/est/x.js")
+        self.touch(".hidden/deep/er/est/x.js")
+        detected = detect_repository_profile(self.repo)
+        self.assertFalse(detected["domain_scan_truncated"], detected["notes"])
+
     def test_detection_is_read_only_and_deterministic(self) -> None:
         self.touch("evals/a.json")
         self.touch("api/openapi.yaml")
@@ -206,6 +229,19 @@ class OnboardingBriefTests(DomainCase):
         self.assertIn("confirm by hand", brief)
         self.assertNotIn("No domain-verification signals detected", brief)
         self.assertNotIn("skip the domain check on day 1", brief)
+
+    def test_depth_pruned_scan_without_signals_is_unknown_not_a_negative_finding(self) -> None:
+        self.touch("a/b/c/d/e/openapi.yaml")
+        brief = self.brief()
+        self.assertIn("UNKNOWN", brief)
+        self.assertIn("confirm by hand", brief)
+        self.assertNotIn("No domain-verification signals detected", brief)
+
+    def test_shallow_repository_without_signals_keeps_the_negative_finding(self) -> None:
+        self.touch("src/main.py")
+        brief = self.brief()
+        self.assertIn("No domain-verification signals detected", brief)
+        self.assertNotIn("UNKNOWN", brief)
 
     def test_truncated_scan_with_signals_keeps_the_incomplete_warning(self) -> None:
         self.touch("a/openapi.yaml")
@@ -303,6 +339,9 @@ class OnboardingPromptTests(unittest.TestCase):
         self.assertIn("verdict.enforce_at", phase4)
         self.assertIn("On exit 2", phase4)
         self.assertIn("Never commit on your own", phase4)
+        self.assertIn("AND no `verdict.base` is set AND `VERIFYSTACK_BASE` is not exported", phase4)
+        self.assertIn("scope staged (gates.json verdict.enforce_at is commit;", phase4)
+        self.assertIn("if that notice is absent, the scope is range", phase4)
         self.assertIn("approval", phase4)
 
     def test_prompt_entry_keys_match_the_gate(self) -> None:
