@@ -13,7 +13,8 @@ time (``<git-dir>/verifystack-gate.lock``, an OS lock released when the process 
 
 Zero-test guard vs ``kind`` (optional, one of ``test``, ``e2e``, ``quality_gate``, ``check``): the guard
 follows the command, never the label. A recognised runner (pytest, unittest) is always guarded. For any other
-command, ``kind`` e2e/quality_gate/check only replaces the "unrecognised runner" note with ``kind=<kind>``.
+command, ``kind`` e2e/quality_gate/check only replaces the "unrecognised runner" note with
+``kind=<kind> (zero-test guard not applied)``: a wrapper that runs pytest inside is not guarded.
 """
 
 from __future__ import annotations
@@ -549,7 +550,7 @@ def run_entry(repo_root: Path, name: str, entry: Entry, paths: Sequence[str]) ->
                 "(install the project's test dependencies into the interpreter that runs the gate)"
             )
     elif entry.kind in _CUSTOM_KINDS:
-        extra = f"; kind={entry.kind}"
+        extra = f"; kind={entry.kind} (zero-test guard not applied)"
     else:
         extra = "; zero-test guard not applied (unrecognised runner)"
     return CheckResult(
