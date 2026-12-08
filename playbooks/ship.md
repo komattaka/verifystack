@@ -17,7 +17,7 @@ Final preparation, verification, cleanup, commit, and push for any completed tas
 
 ## Steps
 1. Run [clean-diff](../skills/clean-diff/SKILL.md) to prune unused imports, dead helpers, debug logs, and AI boilerplate — with automatic test re-verification (and `vs revert-check` for new tests).
-2. Run [verify](../skills/verify/SKILL.md) (`vs gate --full`, then `vs review --runner ...`; pass no scope flag, the scope comes from `.verifystack/gates.json`: with `enforce_at: "commit"` stage the task files first and verify before committing, with `"push"` commit first):
+2. Run [verify](../skills/verify/SKILL.md) (`vs gate --full`, then `vs review --runner ...`; pass no scope flag, the scope comes from `.verifystack/gates.json`: with `enforce_at: "commit"` stage the task files first (new files included), then gate, then review, then commit; an INCONCLUSIVE "not clean" means stage or stash, not commit, with `"push"` commit first):
    - **Layer 1 (Deterministic)**: unit/property tests (plus any mutation tool you added as a `full` entry), typecheck/build, E2E checks, and [quality_gate.template.py](../templates/quality_gate.template.py).
    - **Layer 2 (Multi-Criteria LLM Verifier)**: independent 5-criteria pass for non-trivial changes.
    - **Meta-Change Auto-Trigger**: if an LLM model, `profiles/*.yaml`, `AGENTS.md`, an `enforcement: hard` principle, or `verify`/`trace-eval` spec changed, also run [trace-eval](../skills/trace-eval/SKILL.md) automatically.

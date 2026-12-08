@@ -16,7 +16,7 @@ description: Use before shipping any change. Runs the Layer 1 gate, has an indep
 ## Steps
 1. **Layer 1.** After the final edit, run `vs gate --full`. Pass no scope flag: the scope
    comes from `.verifystack/gates.json`. With `verdict.enforce_at: "commit"` (no remote) the
-   commands default to the staged scope, so stage the change and verify before you commit;
+   commands default to the staged scope, so stage the change first (`git add -A`, new files included: unstaged or untracked changes make the gate INCONCLUSIVE), then gate, then review, then commit; the staged scope never needs a commit to pass;
    otherwise (`"push"`, the default) commit first and they use the range against the resolved
    base. It needs a clean tree and writes `.verifystack/run/<patch-id>/layer1.json`.
    Fix any FAIL first ([no-test-weakening.md](../../principles/no-test-weakening.md)).

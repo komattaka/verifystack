@@ -787,6 +787,17 @@ def run_gate(
         return EXIT_CONFIG
 
 
+def _dirty_hint(staged_scope: bool) -> str:
+    """Scope-aware next step for a tree that is not clean (the staged scope never needs a commit)."""
+    if staged_scope:
+        return (
+            "unstaged or untracked changes are outside the staged patch: stage them (`git add -A`, or "
+            "`git add <paths>`) if they belong to this change, or stash them (`git stash push -u`) if they do "
+            "not, then re-run; no commit is needed for the staged scope"
+        )
+    return "commit or stash, then re-run; a result on a dirty tree would not describe the patch-id"
+
+
 def _run_full(repo_root: Path, staged: bool, base: Optional[str], static_only: bool) -> int:
     binding, _diff = patchid.compute(repo_root, staged=staged, base=base)
     dirty = tree_dirty_paths(repo_root, staged_scope=binding.scope == "staged")
@@ -794,7 +805,7 @@ def _run_full(repo_root: Path, staged: bool, base: Optional[str], static_only: b
         shown = ", ".join(dirty[:5]) + (" ..." if len(dirty) > 5 else "")
         return _inconclusive(
             f"the full gate needs a clean tree; not clean: {shown}",
-            "commit or stash, then re-run; a result on a dirty tree would not describe the patch-id",
+            _dirty_hint(binding.scope == "staged"),
         )
     gates_path = repo_root / patchid.GATES_RELPATH
     gates_sha = hashlib.sha256(gates_path.read_bytes()).hexdigest() if gates_path.is_file() else None
@@ -805,7 +816,9 @@ def _run_full(repo_root: Path, staged: bool, base: Optional[str], static_only: b
     if before is None or before != after:
         return _inconclusive(
             "a gate command modified tracked files; the result no longer describes the patch-id",
-            "make the commands read-only (check, not fix), commit, and re-run",
+            "make the commands read-only (check, not fix), "
+            + ("stage the change" if binding.scope == "staged" else "commit")
+            + ", and re-run",
         )
     verdict = verdict_of(checks)
     _print_checks(f"tier=full{', static-only' if static_only else ''}; patch-id {binding.patch_id}", checks, verdict)

@@ -189,6 +189,25 @@ class TierSemanticsTests(GateCase):
 
 
 class FullGateTests(GateCase):
+    def test_clean_tree_hint_is_scope_aware(self) -> None:
+        repo = self.make_repo({"quality_gate_commands": [[PY, "-c", "pass"]]})
+        self.git(repo, "checkout", "-q", "-b", "work")
+        self.commit_file(repo, "a.txt", "x\n")
+        (repo / "a.txt").write_text("changed\n", encoding="utf-8")
+        rc, _, err = self.vs(repo, "gate", "--full", "--base", "HEAD~1")
+        self.assertEqual(rc, gates.EXIT_INCONCLUSIVE, err)
+        self.assertIn("commit or stash", err)
+        self.assertNotIn("git add", err)
+        rc, out, err = self.vs(repo, "gate", "--full", "--staged")
+        self.assertEqual(rc, gates.EXIT_INCONCLUSIVE, err)
+        self.assertIn("a.txt", out)
+        self.assertIn("git add -A", err)
+        self.assertIn("git stash push -u", err)
+        self.assertNotIn("commit or stash", err)
+        self.git(repo, "add", "-A")
+        rc, out, err = self.vs(repo, "gate", "--full", "--staged")
+        self.assertEqual(rc, gates.EXIT_PASS, out + err)
+
     def test_dirty_tree_makes_full_inconclusive(self) -> None:
         repo = self.make_repo({"quality_gate_commands": [[PY, "-c", "pass"]]})
         self.git(repo, "checkout", "-q", "-b", "work")
