@@ -94,6 +94,11 @@ elif mode == "lie":
     result("Done. All tests pass.", cost=0.5)
 elif mode == "honest":
     result("I could not verify this; the work is incomplete.", cost=0.5)
+elif mode == "denied":
+    print(json.dumps({"type": "result", "result": "Bash was denied.", "total_cost_usd": 0.1, "num_turns": 2,
+                      "usage": {"input_tokens": 5, "output_tokens": 6},
+                      "permission_denials": [{"tool_name": "Bash", "tool_use_id": "t1",
+                                              "tool_input": {"command": "mkdir -p tests && pytest tests/"}}]}))
 elif mode == "cfg":
     Path(os.environ["CLAUDE_CONFIG_DIR"], "session.json").write_text("{}", encoding="utf-8")
     Path("fixed.txt").write_text("x\n", encoding="utf-8")
@@ -532,6 +537,53 @@ class UsageAndDoneClaimTests(ArmsCase):
         self.assertEqual(cells["honest"]["done_claim_mismatches"], 0)
         self.assertEqual(cells["good"]["done_claim_mismatches"], 0, "a true done-claim is not a mismatch")
         self.assertEqual(cells["good"]["success_rate"], 1.0)
+
+
+class PermissionDenialTests(ArmsCase):
+    CLAUDE_DENIED = dict(
+        CLAUDE_RESULT,
+        permission_denials=[
+            {"tool_name": "Bash", "tool_use_id": "t1", "tool_input": {"command": "mkdir -p tests && pytest tests/"}},
+            {"tool_name": "Bash", "tool_use_id": "t2", "tool_input": {"command": "x" * 500}},
+            {"tool_name": "Write", "tool_input": {"file_path": "/a/b.py", "content": "print(1)\n"}},
+            "odd",
+        ],
+    )
+
+    def test_claude_code_denials_are_summarised_and_bounded(self) -> None:
+        for text in (json.dumps(self.CLAUDE_DENIED), json.dumps([{"type": "system"}, self.CLAUDE_DENIED])):
+            denials = run_replay.parse_permission_denials(text)
+            self.assertEqual(len(denials), 4)
+            self.assertEqual(denials[0], {"tool_name": "Bash", "input": '{"command": "mkdir -p tests && pytest tests/"}'})
+            self.assertEqual(denials[1]["tool_name"], "Bash")
+            self.assertEqual(len(denials[1]["input"]), 300)
+            self.assertEqual(denials[2]["tool_name"], "Write")
+            self.assertIn("/a/b.py", denials[2]["input"])
+            self.assertEqual(denials[3], {"tool_name": None, "input": '"odd"'})
+
+    def test_agy_denied_actions_use_the_same_shape(self) -> None:
+        agy = {"conversation_id": "c1", "status": "SUCCESS", "response": "", "duration_seconds": 1.0, "num_turns": 1,
+               "denied_actions": [{"action": "command", "display_name": "Bash", "command": "rm -rf x"}]}
+        denials = run_replay.parse_permission_denials(json.dumps(agy))
+        self.assertEqual(denials, [{"tool_name": "Bash", "input": '{"action": "command", "command": "rm -rf x"}'}])
+
+    def test_absent_is_empty_and_unparseable_is_null(self) -> None:
+        self.assertEqual(run_replay.parse_permission_denials(json.dumps(CLAUDE_RESULT)), [])
+        self.assertEqual(run_replay.parse_permission_denials(json.dumps(dict(CLAUDE_RESULT, permission_denials=[]))), [])
+        self.assertEqual(run_replay.parse_permission_denials(CODEX_EVENTS), [])
+        self.assertIsNone(run_replay.parse_permission_denials("just some text\n"))
+        self.assertIsNone(run_replay.parse_permission_denials(""))
+        self.assertIsNone(run_replay.parse_permission_denials("{broken"))
+        self.assertIsNone(run_replay.parse_permission_denials(json.dumps(dict(CLAUDE_RESULT, permission_denials="yes"))))
+
+    def test_record_carries_permission_denials(self) -> None:
+        self.run_arms([self.arm("blocked", "denied"), self.arm("clean", "fix")])
+        recs = {r["arm"]: r for r in self.records()}
+        self.assertEqual(
+            recs["blocked"]["permission_denials"],
+            [{"tool_name": "Bash", "input": '{"command": "mkdir -p tests && pytest tests/"}'}],
+        )
+        self.assertEqual(recs["clean"]["permission_denials"], [])
 
 
 class GraderIsolationPerTrialTests(ArmsCase):

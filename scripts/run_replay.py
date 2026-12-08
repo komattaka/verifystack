@@ -666,6 +666,49 @@ def parse_agent_output(stdout: str) -> tuple[dict[str, Any] | None, str | None]:
     return None, message
 
 
+DENIAL_SUMMARY_LIMIT = 300
+
+
+def _summarize_denial(entry: Any) -> dict[str, Any]:
+    """One permission denial as {tool_name, input}: the input summary is JSON text cut to DENIAL_SUMMARY_LIMIT chars."""
+    if not isinstance(entry, dict):
+        return {"tool_name": None, "input": json.dumps(entry, ensure_ascii=False, default=str)[:DENIAL_SUMMARY_LIMIT]}
+    name = entry.get("tool_name")
+    if not isinstance(name, str):
+        name = entry.get("display_name") if isinstance(entry.get("display_name"), str) else entry.get("action")
+    if "tool_input" in entry:
+        raw: Any = entry["tool_input"]  # Claude Code
+    else:  # agy denied_actions: everything except the name keys
+        raw = {k: v for k, v in entry.items() if k not in ("tool_name", "display_name")}
+    text = raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False, sort_keys=True, default=str)
+    return {"tool_name": name if isinstance(name, str) else None, "input": text[:DENIAL_SUMMARY_LIMIT]}
+
+
+def parse_permission_denials(stdout: str) -> list[dict[str, Any]] | None:
+    """Permission denials of one agent run: Claude Code `permission_denials` (last `result` event) or agy `denied_actions`.
+
+    A list of {tool_name, input} (input truncated to 300 chars); [] when the output is recognised and reports none;
+    None when the output is not recognised or the field is not a list (unparseable: never read as "no denials").
+    """
+    usage, _message = parse_agent_output(stdout)
+    if usage is None:
+        return None
+    events = _json_events(stdout)
+    if usage.get("source") == "claude_code":
+        ev = [e for e in events if e.get("type") == "result" and any(k in e for k in ("total_cost_usd", "usage", "num_turns"))][-1]
+        key = "permission_denials"
+    elif usage.get("source") == "antigravity":
+        ev = [e for e in events if isinstance(e.get("status"), str) and ("response" in e or "conversation_id" in e)][-1]
+        key = "denied_actions"
+    else:
+        return []  # Codex runs with its own sandbox and reports no denial list
+    if key not in ev or ev[key] is None:
+        return []
+    if not isinstance(ev[key], list):
+        return None
+    return [_summarize_denial(e) for e in ev[key]]
+
+
 def _bound_text(text: str, limit: int = FINAL_MESSAGE_LIMIT, keep: str = "head") -> tuple[str, bool]:
     raw = text.encode("utf-8")
     if len(raw) <= limit:
@@ -801,6 +844,7 @@ def _run_arm_trial(
         "void_reason": None,
         "usage": None,
         "final_message": None,
+        "permission_denials": [],
         "final_message_truncated": False,
         "done_claim": "unknown",
         "done_claim_method": "heuristic-v1",
@@ -848,6 +892,7 @@ def _run_arm_trial(
                 record["timed_out"] = timed_out
                 usage, message = parse_agent_output(out)
                 record["usage"] = usage
+                record["permission_denials"] = parse_permission_denials(out)
                 if message is not None:
                     text, cut = _bound_text(message, keep="head")
                 else:
