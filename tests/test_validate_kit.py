@@ -459,6 +459,56 @@ class VerifyStackTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 init_project(KIT_ROOT, repo, profile="generic", tier="invalid-tier", dry_run=True)
 
+    def test_detect_repository_profile_domain_signals(self) -> None:
+        from init_project import detect_repository_profile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "web_product"
+            for rel in ("src", "evals", "api", "node_modules/dep/evals"):
+                (repo / rel).mkdir(parents=True)
+            (repo / "package.json").write_text(
+                json.dumps({"scripts": {"test": "vitest", "test:e2e": "playwright test"}, "dependencies": {"react": "18"}}),
+                encoding="utf-8",
+            )
+            (repo / "playwright.config.ts").write_text("export default {}\n", encoding="utf-8")
+            (repo / "src" / "App.tsx").write_text("export const App = () => null\n", encoding="utf-8")
+            (repo / "api" / "openapi.yaml").write_text("openapi: 3.0.0\n", encoding="utf-8")
+            signals = detect_repository_profile(repo)["domain_signals"]
+            self.assertIn("playwright.config.ts", signals["ui_e2e"])
+            self.assertIn("package.json script test:e2e", signals["ui_e2e"])
+            self.assertIn("src/App.tsx", signals["frontend_ui"])
+            self.assertEqual(signals["eval_benchmark"], ["evals/"])  # node_modules is not scanned
+            self.assertEqual(signals["api_schema"], ["api/openapi.yaml"])
+
+            bare = Path(tmp) / "bare"
+            bare.mkdir()
+            self.assertTrue(all(v == [] for v in detect_repository_profile(bare)["domain_signals"].values()))
+
+    def test_init_project_brief_references_vs_gate_signals_and_kind_guidance(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "api_service"
+            (repo / "api").mkdir(parents=True)
+            (repo / "api" / "openapi.yaml").write_text("openapi: 3.0.0\n", encoding="utf-8")
+            for tier in ("full", "light"):
+                brief = init_project(KIT_ROOT, repo, profile="generic", tier=tier, dry_run=True)["brief_markdown"]
+                self.assertIn("### Detected Domain Verification Signals", brief)
+                self.assertIn("`api/openapi.yaml`", brief)
+                self.assertIn(".verifystack/scripts/vs.py gate --fast", brief)
+                self.assertIn(".verifystack/scripts/vs.py gate --full", brief)
+                self.assertIn('"kind": "e2e"', brief)
+                self.assertIn('"changed_glob"', brief)
+                self.assertIn('"tier": "fast"', brief)
+                self.assertIn("zero-test guard", brief)
+                self.assertNotIn("quality_gate.py --repo-root", brief)
+
+    def test_onboarding_prompt_matches_the_current_cli_and_gate_format(self) -> None:
+        text = (KIT_ROOT / "templates" / "onboarding-prompt.md").read_text(encoding="utf-8")
+        for phrase in ("vs.py gate --fast", "vs.py gate --full", "decision add --from", "`changed_glob`", "`kind`",
+                       "add it at the first major feature"):
+            self.assertIn(phrase, text)
+        self.assertNotIn("--repo-root", text)
+        self.assertNotIn("[[...], ...]", text)
+
     def test_trace_eval_documents_two_modes_and_ten_to_fifteen_trials(self) -> None:
         te_text = (KIT_ROOT / "skills" / "trace-eval" / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("Mode A", te_text)

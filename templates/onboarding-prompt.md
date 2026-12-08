@@ -1,49 +1,65 @@
 # Agent-Agnostic Project Onboarding Prompt (`verifystack`)
 
-> Paste this prompt into **any** AI coding agent (Antigravity, Claude Code, Codex, Grok Build, or another tool) after running `python3 scripts/init_project.py --target <repo>` (Windows: `py -3 scripts/init_project.py ...`). Zero vendor-specific CLI commands are required.
+> Paste this prompt into **any** AI coding agent (Antigravity, Claude Code, Codex, Grok Build, or another tool) after running `python3 scripts/init_project.py --target <repo>` (Windows: `py -3 scripts/init_project.py ...`). Zero vendor-specific CLI commands are required. In this prompt `vs` means `python3 .verifystack/scripts/vs.py` (Windows: `py -3 .verifystack\scripts\vs.py`).
 
 ```markdown
-You are onboarding `verifystack` into this repository. Inspect the codebase carefully and propose concrete, domain-tailored drafts first so the user only confirms or adjusts (never force the user to invent eval designs from scratch), and never overwrite existing human decisions or domain code.
+You are onboarding `verifystack` into this repository. Inspect the codebase carefully and propose concrete, domain-tailored drafts first so the user only confirms or adjusts (never force the user to invent eval or check designs from scratch), and never overwrite existing human decisions or domain code. `vs` below means `python3 .verifystack/scripts/vs.py`.
 
 ## Phase 1 — Inspect the Repository, Pre-Scan Brief & Harness Profile
-1. Read `.verifystack/onboarding-brief.md` (note the selected **Adoption Tier** `full` vs `light`, detected stacks, directories, README signals, hub files, and harness `replay_execution` info).
+1. Read `.verifystack/onboarding-brief.md`. Note the selected **Adoption Tier** (`full` vs `light`), detected stacks, directories, README signals, hub files, harness `replay_execution` info, the existing test/lint/build runners under **Candidate Layer 1 Verification Commands**, and the **Detected Domain Verification Signals** (UI/E2E tooling, frontend UI, eval/benchmark directories, API/schema contracts). The signals are observed facts; anything else is your inference and must be labelled as such.
 2. Read `README.md`, core domain source modules, and existing test files to understand what this product actually does (whether fintech, legal tech, HR tech, physical AI, security, web, ML/DSP, CLI, etc.).
 3. Read `.verifystack/profile.yaml`, `.verifystack/AGENTS.md`, and `.verifystack/skills/trace-eval/SKILL.md`.
 
-## Phase 2 — Proactive AI Proposal & Targeted Interview (3–5 Questions Max)
-Before editing repository config files, present a concise **AI Draft Proposal** grounded in the code you just read, then ask the user to confirm or adjust in 3–5 quick questions:
+## Phase 2 — Proactive AI Proposal & Targeted Interview (4 Questions)
+Before editing repository config files, present a concise **AI Draft Proposal** grounded in the code you just read, then ask the user to confirm or adjust in these 4 questions (Q4 only in `full` tier). Ask them one at a time; a recommendation and a skip option come with every question.
 
-1. **Q1 — Adoption Tier (`light` Escape Hatch vs `full` Dual-Layer)**:
+1. **Q1 — Adoption Tier (`light` vs `full`)**:
    Confirm whether to keep the pre-selected tier or switch:
-   - **Light Mode (Quick Start Escape Hatch)**: Enforce only a thin root `AGENTS.md` (`<= 90` lines), `D-001` hard invariants in `docs/decisions/decision-ledger.md`, and existing Layer 1 checks in `.verifystack/gates.json`. Defer mandatory independent-verifier runs and `N = 10–15` Mode B replay until a graduation trigger occurs.
-   - **Full Mode (Dual-Layer + Multi-Trial Eval)**: Full Dual-Layer Verification plus a domain-specific `N = 10–15` Mode B replay benchmark.
-2. **Q2 — Proposed Domain Failure Modes & Hard Invariants (`D-001`)**:
-   Propose 2–3 high-cost failure modes specific to this product's domain (e.g., contract/compliance misinterpretation in legal tech, invariant/collision violation in robotics/physical AI, ledger/rounding drift in fintech, silent fallback or leakage in ML/web) and candidate `D-001` rules to confirm/refine.
-3. **Q3 — Confirmed Layer 1 Commands & Shared Hub Contracts**:
-   Present the detected non-interactive test/typecheck/lint/build commands and candidate hub files (`package.json`, schemas, core routers) for quick sign-off.
-4. **Q4 — Proposed Verification Plan (Tier-Specific)**:
-   - **If `full`**: Proactively **draft 2–3 concrete `N = 10–15` Mode B replay scenarios** (`Defect Audit`, `Bugfix + Regression Replay`, `Ladder/Ledger Adherence`) using real files/fixtures from this repo (agent-visible tasks in `.verifystack/eval/tasks/`; graders written to a directory OUTSIDE the repository, never committed) AND show how to execute them cleanly using `replay_execution` in `.verifystack/profile.yaml`. Ask the user to approve/adjust.
-   - **If `light`**: Confirm the minimal starter checklist and the 3 graduation triggers (model upgrade, AI-missed production bug, or multi-agent scaling) recorded in `.verifystack/eval-benchmark.md`.
+   - **Light**: a thin root `AGENTS.md` (`<= 90` lines), the legacy `D-001` baseline in `docs/decisions/decision-ledger.md`, and deterministic Layer 1 checks in `.verifystack/gates.json`. Independent-verifier runs and the `N = 10–15` Mode B replay are deferred until a graduation trigger occurs.
+   - **Full**: Light plus the Dual-Layer independent verifier and a domain-specific `N = 10–15` Mode B replay benchmark (Q4).
+2. **Q2 — Domain Failure Modes & Initial Rules (D16 draft)**:
+   Propose 2–3 high-cost failure modes specific to this product's domain (for example contract/compliance misinterpretation in legal tech, invariant/collision violation in robotics/physical AI, ledger/rounding drift in fintech, silent fallback or leakage in ML/web), then turn the ones the user confirms into initial rules.
+   - Record only constraints and authority that a human alone can set. Facts, implementation choices and ratifications of finished work are not decisions.
+   - Machine-checkable rules go to the D16 decision store (`.verifystack/decisions.jsonl`); rationale and history stay in `docs/decisions/decision-ledger.md` (keep the existing `D-001`).
+   - You only DRAFT. Write one JSON draft per rule to `.verifystack/run/decision-draft-<n>.json` (git-ignored) with exactly these keys: `statement` (one line, at most 400 characters), `scope` (a non-empty list of repository-relative path globs such as `src/billing/**`, no leading `/`, `..` or `./`), optional `check` (a command argv that gates the rule; it runs inside `vs gate --full` only when a changed path matches `scope`), `source` as `{"kind": "human-chat", "ref": "<where the user said it>", "utterance": "<the user's own words, quoted from this chat, not your paraphrase>"}`, and optional `supersedes` / `expires_at`. Never write `id`, `created_at`, `prev_sha256` or any other machine field, and never edit `.verifystack/decisions.jsonl` by hand.
+   - Only a human at a terminal can confirm. Ask the user to run, in their own terminal: `python3 .verifystack/scripts/vs.py decision add --from .verifystack/run/decision-draft-<n>.json` (Windows: `py -3 ...`), check the preview, and type the shown 8 hex characters. Then commit `.verifystack/decisions.jsonl`. If the user declines, record nothing.
+3. **Q3 — Two-Tier Layer 1 Design (the core question)**:
+   1. **Split the existing commands** (from the brief's Candidate Layer 1 Verification Commands, verified to run non-interactively) into a fast and a full tier and propose the exact `gates.json` entries:
+      - `tier: "fast"`: seconds, runs on every commit over the staged scope (linters, formatters, type checks, the unit tests nearest the change). Add `changed_glob` (for example `["src/**/*.py"]`) so the entry runs only when a matching path is staged, and pass `{changed}` as an argv element to hand the matching paths to the tool.
+      - `tier: "full"` (the default): everything else (the whole test suite, build, heavy checks); it runs once on the final patch in `vs gate --full`, which runs every entry.
+      - `kind` (optional label: `test`, `e2e`, `quality_gate` or `check`; anything else is a FAIL) names what a custom command is. It never disables the zero-test guard: a recognised runner (`pytest`, `python -m unittest`) that executes 0 tests always FAILS whatever `kind` says. Only `allow_zero_tests: true` opts out, and only for a repo that has legitimately no tests.
+   2. **Propose 1 to 3 missing domain checks, concretely, by product type** (use the brief's Detected Domain Verification Signals as evidence; otherwise say it is your inference):
+      - **Web / UI**: a headless E2E of the one main user flow, failing on any console error or failed HTTP request (`kind: "e2e"`, `tier: "full"`).
+      - **ML / DSP / numeric**: a baseline regression (the metric against a recorded baseline with a stated tolerance) plus a runtime budget gate (`kind: "quality_gate"`, `tier: "full"`).
+      - **API / data**: schema-compatibility (no breaking change against the previous schema) or an invariant test over the contract (`kind: "quality_gate"` or `"check"`, `tier: "full"`, with `changed_glob` on the schema files).
+      - **A brand-new repository (nothing to test yet)**: propose nothing heavy; record only the growth trigger ("add it at the first major feature") in `AGENTS.md`.
+   3. **Day 1 must not force heavy tests that would run with nothing to test.** Always offer an explicit skip: "add it at the first major feature". If the user skips, scaffold nothing and write the growth trigger down.
+   4. **Scaffold only the ONE minimal check the user approves.** It must be deterministic, headless, time-bounded, free of secrets and external services, exit 0 on success and non-zero on failure, and live in the project's own language and layout. Wire it in as a `gates.json` entry with `tier: "full"` and `kind` set to `e2e` or `quality_gate`, or, when it enforces a human decision on specific paths, as the `check` of a scoped D16 draft (Q2). If you wrap it in `pytest` or `python -m unittest`, make sure at least one test runs. Run it once and show the output.
+4. **Q4 — Mode B Behavioural Eval Scenarios (`full` tier only)**:
+   First state the difference. **Product tests** (Q3) check that this product's code is correct; they are deterministic and run on every patch. **Agent-behaviour evals** (`trace-eval` Mode B) measure how the coding agent behaves in this repository (does it find seeded defects, keep the decisions, avoid weakening tests), over `N = 10–15` fresh-context trials; they are not part of every patch and run when the model, harness or rules change.
+   Then draft 2–3 concrete scenarios (`Defect Audit`, `Bugfix + Regression Replay`, `Ladder/Ledger Adherence`) using real files and fixtures from this repo (agent-visible tasks in `.verifystack/eval/tasks/`; graders written to a directory OUTSIDE the repository, never committed) and show how to run them with `replay_execution` in `.verifystack/profile.yaml`. In `light` tier, skip Q4: confirm the minimal starter checklist and the 3 graduation triggers (model upgrade, AI-missed production bug, or multi-agent scaling) recorded in `.verifystack/eval-benchmark.md`.
 
 ## Phase 3 — Tailor Repository Assets (Non-Destructive)
 After the user confirms:
 1. **Create or refine root `AGENTS.md` (`<= 90` lines)**:
-   - Establish Precedence #1 (`docs/decisions/decision-ledger.md`) > Active Plans > Architecture Docs > `.verifystack/AGENTS.md`.
-   - Record Adoption Tier (`light` or `full`), confirmed Hard Invariants, Shared Hub files, and exact Layer 1 commands.
-2. **Update `docs/decisions/decision-ledger.md` (Append-Only)**:
-   - Preserve all existing `D-XXX` entries untouched; append confirmed baseline decisions (`D-001`, etc.).
-3. **Configure `.verifystack/gates.json`**:
-   - Store verified non-interactive commands under `{"quality_gate_commands": [[...], ...]}` (never invoke interactive linters such as unconfigured `next lint`).
+   - Establish Precedence #1 (`docs/decisions/decision-ledger.md` and active D16 decisions, `vs decision active`) > Active Plans > Architecture Docs > `.verifystack/AGENTS.md`.
+   - Record the Adoption Tier, the confirmed hard invariants, shared hub files, the exact Layer 1 commands (`vs gate --fast`, `vs gate --full`) and any growth trigger from Q3.
+2. **Update `docs/decisions/decision-ledger.md` (append-only)**: preserve every existing `D-XXX` entry untouched; append confirmed baseline decisions only as rationale. Do not duplicate a rule that is already a D16 decision.
+3. **Configure `.verifystack/gates.json`** (merge; never overwrite what is there):
+   - Store the verified non-interactive commands under `{"quality_gate_commands": [...]}` as dict entries, for example `{"command": ["python", "-m", "pytest", "-q"], "tier": "full"}` and `{"command": ["python", "-m", "ruff", "check", "{changed}"], "tier": "fast", "changed_glob": ["*.py"]}`. A plain argv list is accepted and means `tier: "full"`. Keep the portable `python` token as the first element of a Python command. Valid entry keys are exactly `command`, `tier`, `changed_glob`, `kind`, `allow_zero_tests`; an unknown key, tier or kind is a FAIL. Never invoke interactive linters such as an unconfigured `next lint`.
+   - Add the ONE approved domain check from Q3, if any. Keep an existing `verdict` block (for example `enforce_at`) as it is.
+   - Never add `allow_zero_tests` to hide a runner that finds nothing.
 4. **Create `.verifystack/eval-benchmark.md` from `.verifystack/templates/eval-benchmark.template.md`**:
-   - **In `full` mode**: Populate pinned snapshot, AI-proposed `N = 10–15` domain scenarios as agent-visible task prompts only (the scoring commands and thresholds go to the grader directory outside the repo, not into this file), and harness `replay_execution` steps from `.verifystack/profile.yaml`.
-   - **In `light` mode**: Set `Status: Deferred (Light Tier)` with clear graduation triggers so the user can scale up later in seconds.
+   - **In `full` mode**: populate the pinned snapshot, the approved `N = 10–15` scenarios as agent-visible task prompts only (the scoring commands and thresholds go to the grader directory outside the repo, not into this file), and the harness `replay_execution` steps from `.verifystack/profile.yaml`.
+   - **In `light` mode**: set `Status: Deferred (Light Tier)` with the graduation triggers so the user can scale up later in seconds.
 
 ## Phase 4 — Verify & Hand Back
-Run:
-- `python3 .verifystack/quality_gate.py --repo-root . --static-only` (Windows: `py -3 ...`)
-- `python3 .verifystack/quality_gate.py --repo-root .` (once `.verifystack/gates.json` is configured; Windows: `py -3 ...`)
+Run, from the repository root (stage new files first with `git add -A`, because the fast gate reads the index and a full gate in staged scope needs no unstaged edits to tracked files):
+- `python3 .verifystack/scripts/vs.py gate --fast`
+- `python3 .verifystack/scripts/vs.py gate --full` (Windows: `py -3 .verifystack\scripts\vs.py gate --full`). With no scope flag `.verifystack/gates.json` decides the scope; if it cannot be resolved (exit 3), pass `--base <ref>` or `--staged` rather than guessing.
+- `python3 .verifystack/scripts/vs.py decision check` when a D16 decision was recorded.
 - Confirm root `AGENTS.md` has `<= 90` lines and every relative link resolves.
-Report exact outputs cleanly.
+Exit codes: 0 PASS, 1 FAIL, 2 INCONCLUSIVE (for example a dirty tree), 3 configuration error. Report the exact outputs. Do not weaken a check to get a PASS. Offer, but do not install without approval, the opt-in git hooks (`vs hooks install`).
 ```
 
 ---
@@ -52,5 +68,5 @@ Report exact outputs cleanly.
 - Generic workflow entry router: [AGENTS.md](../AGENTS.md)
 - Dual-Mode behavioral evaluation protocol: [trace-eval](../skills/trace-eval/SKILL.md)
 - Multi-Trial Offline Benchmark template: [eval-benchmark.template.md](eval-benchmark.template.md)
-- Quality Gate runner template: [quality_gate.template.py](quality_gate.template.py)
+- Quality Gate shim (same as `vs gate --full`): [quality_gate.template.py](quality_gate.template.py)
 - Starter Decision Ledger template: [decision-ledger.md](decision-ledger.md)
