@@ -840,7 +840,8 @@ class VerifyStackTests(unittest.TestCase):
             self.assertEqual(found_env, sys.executable)
 
             found_dir = vs_mod._find_python312(env={"PATH": ""}, search_dirs=(search_dir,))
-            self.assertEqual(found_dir, str(cand))
+            self.assertIsNotNone(found_dir)
+            self.assertEqual(os.path.normcase(found_dir), os.path.normcase(str(cand)))
 
             self.assertIsNone(vs_mod._find_python312(env={"PATH": ""}, search_dirs=()))
 
