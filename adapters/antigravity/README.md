@@ -77,8 +77,8 @@ recorded output of `vs review --runner` and plain `agy -p` calls on the owner's 
 | `--settings '{"permissions":{"allow":["command(git status)"]}}'` pre-approves a command in a headless run (SUCCESS); the rule syntax is `command(<target>)` | verified | owner run |
 | Exact-command allow-list trips on unlisted read-only commands (`git ls-files` was auto-denied, verdict INCONCLUSIVE); prefix-by-tool list adopted | verified | owner run 2026-12-07 |
 | Clone isolation: vs commands (`patch-id`, `diff`, `decision active`, unittest) work under the admin sandbox | verified | owner run 2026-12-07 |
-| What `command(<target>)` matches beyond an exact command: arguments after the target (`git status --short` under `command(git status)` appears to match), a partial-token prefix such as `command(python3 .verifystack-probe/)`, and chained shapes (`;`, `&&`, `|`) | pending owner run | owner run |
-| `--settings` as a file path instead of an inline JSON string (help says both work) | pending owner run | help |
+| What `command(<target>)` matches beyond an exact command: arguments after the target (`git status --short` under `command(git status)` matches), a partial-token prefix (`command(python3 .verifystack-probe/)` was **auto-denied** on `python3 .verifystack-probe/hello.py`; Antigravity matches command/subcommand tokens, not path arguments), and chained shapes (`git status --short && git rev-parse --short HEAD` under `command(git)` succeeded, while `git log -n 1 --oneline \| cat` was **auto-denied** because `cat` lacked an allow rule) | verified (agy 1.5.25, 2026-12-08) | live run |
+| `--settings` as a file path instead of an inline JSON string | verified (`exit 0`, `status: SUCCESS`, 0 denials) | live run |
 | The allow-listed commands (prefix-by-tool list, `read_file(<temp dir>)`, `write_file(<clone>/.verifystack-probe)`) suffice: a whole review completes with no denial | verified (owner run 2026-12-07) | owner run |
 | A full `vs review --runner` completes on agy 1.5.25 (admin-enforced sandbox, clone isolation, `gemini-4-neon-medium`, tier standard); the derived Gemini schema returns structured output | verified (owner run 2026-12-07) | owner run |
 | Clean trial repo: verdict PASS (exit 0), `outcome ok`, `status SUCCESS`, `verdict check` exits 0; about 105 s and 38.7k total tokens; no extra worktree left in the author repo | verified (owner run 2026-12-07) | owner run |
@@ -86,14 +86,14 @@ recorded output of `vs review --runner` and plain `agy -p` calls on the owner's 
 | The verifier writes its probe file under `.verifystack-probe/` and runs it with one plain command | verified (owner run 2026-12-07) | owner run |
 | `--print-timeout` default unlimited; on expiry partial output and exit 0 | verified (binary); not passed, vs owns the timeout | binary |
 | Hook file `.agents/hooks.json`: named hooks at the top level, `Stop` is a flat handler list, `type: command`, `timeout` seconds | verified | docs, binary |
-| Stop hook output `{"decision": "continue", "reason": ...}`; any other value lets the agent stop; stdin carries `continuationActive` | verified | docs, binary |
-| A hook command's cwd is the directory of `hooks.json` (`.agents/`), hence `../.verifystack/...` | verified (docs); live behaviour: pending owner run | docs |
-| Hook exit codes | undocumented | docs |
+| Stop hook output `{"decision": "continue", "reason": ...}`; any other value lets the agent stop; stdin carries `continuationActive` and `terminationReason` (`stop_hook.py` blocks only on `None` / `"NO_TOOL_CALL"`, never on `USER_CANCELED` or `ERROR`); non-blocking `{}` + stderr is dropped silently from model context and transcript | verified | docs, binary, live run |
+| A hook command's cwd is the directory of `hooks.json` (`.agents/`), hence `../.verifystack/...`; `stop_hook.py` runs `vs status` in `payload["cwd"]` | verified (`os.getcwd() == <repo>/.agents`) | docs, live run |
+| Hook non-zero exit codes (`1`, `2`) with non-JSON stderr | fail-open / ignored (`agy -p` exited `0` with `status: SUCCESS`; only stdout JSON `decision: "continue"` blocks) | live run |
 | Agent definitions `.agents/agents/<name>.md`; frontmatter `name description tools model mainAgent subagent commandExecutionPolicy`; `model` is `inherit`, `flash` or `pro`; tools `read_file`, `run_command` | verified | docs, binary |
 | Skills directory `.agents/skills/<name>/SKILL.md` | verified | docs, binary |
 | Admin-enforced sandbox (`sandbox_mode_enabled: true`, `outside_workspace_file_access_policy: ALWAYS_ASK`): a linked worktree's git dir is outside the workspace, so the verifier gets `not a git repository` and is denied; the adapter uses clone isolation (`"isolation": "clone"`) | verified | owner run 2026-12-07 |
 | Orchestrator planner check is never the verifier | by design (D8) | design |
-| `--sandbox` as a read-only isolation | not used; pending owner run | help |
+| `--sandbox` as a read-only isolation | not used (`--sandbox` did not block `python3` writes to `/tmp` on macOS; isolation relies on `DisposableClone` + author tree snapshot) | live run |
 
 ## Runner verification (owner run, on a machine with your Antigravity licence)
 

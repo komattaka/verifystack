@@ -18,11 +18,12 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 TOOLS = ("claude-code", "codex", "grok-build", "antigravity")
 VS = Path(__file__).resolve().parent.parent / "scripts" / "vs.py"
 OK_STATES = ("pass", "empty")
+AGY_BLOCKABLE_REASONS = (None, "NO_TOOL_CALL")
 
 
 def _payload() -> Dict[str, Any]:
@@ -35,10 +36,12 @@ def _payload() -> Dict[str, Any]:
         return {}
 
 
-def _status() -> Dict[str, Any]:
+def _status(cwd: Optional[str] = None) -> Dict[str, Any]:
+    run_cwd = str(cwd) if isinstance(cwd, str) and cwd.strip() and Path(cwd).is_dir() else None
     try:
         proc = subprocess.run(
             [sys.executable, str(VS), "status", "--json"],
+            cwd=run_cwd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -72,7 +75,11 @@ def render(tool: str, state: Dict[str, Any], block: bool, payload: Dict[str, Any
     # Claude Code and Codex mark a turn that a Stop hook already continued; never loop on it.
     blocking = block and state.get("state") not in OK_STATES and payload.get("stop_hook_active") is not True
     if tool == "antigravity":  # its Stop payload marks a turn a hook already continued: never loop on it
-        blocking = blocking and payload.get("continuationActive") is not True
+        blocking = (
+            blocking
+            and payload.get("continuationActive") is not True
+            and payload.get("terminationReason") in AGY_BLOCKABLE_REASONS
+        )
     if tool in ("claude-code", "codex"):
         if blocking:
             return "", msg + "\n", 2  # exit 2: the agent keeps working with this reason
@@ -92,8 +99,9 @@ def main() -> int:
     parser.add_argument("--tool", required=True, choices=TOOLS)
     parser.add_argument("--block", action="store_true", help="opt-in: keep the agent working without a PASS")
     args = parser.parse_args()
+    payload = _payload()
     try:
-        out, err, code = render(args.tool, _status(), args.block, _payload())
+        out, err, code = render(args.tool, _status(payload.get("cwd")), args.block, payload)
     except Exception as exc:  # noqa: BLE001 - fail closed only when blocking was opted into
         out, err, code = render(args.tool, {"state": "unknown", "problems": [str(exc)]}, args.block, {})
     sys.stdout.write(out)

@@ -11,9 +11,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import shutil
+import subprocess
 import sys
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Mapping, Optional, Sequence
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -177,6 +180,83 @@ def _default_scope(args: argparse.Namespace) -> None:
 
 
 MIN_PYTHON = (3, 12)
+_PYTHON_NAMES = ("python3.15", "python3.14", "python3.13", "python3.12", "python3", "python")
+_DEFAULT_PYTHON_DIRS = (
+    Path("/opt/homebrew/bin"),
+    Path("/usr/local/bin"),
+    Path.home() / ".local" / "bin",
+    Path.home() / ".pyenv" / "shims",
+)
+
+
+def _is_python312_executable(path: str) -> bool:
+    if not path:
+        return False
+    if tuple(sys.version_info[:2]) < MIN_PYTHON and os.path.abspath(path) == os.path.abspath(sys.executable):
+        return False
+    try:
+        proc = subprocess.run(
+            [path, "-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _find_python312(
+    env: Optional[Mapping[str, str]] = None,
+    search_dirs: Optional[Sequence[Path]] = None,
+) -> Optional[str]:
+    """Locate a Python 3.12+ interpreter via VERIFYSTACK_PYTHON, PATH, or standard install dirs."""
+    env_map = os.environ if env is None else env
+    candidates: List[str] = []
+    explicit = env_map.get("VERIFYSTACK_PYTHON")
+    if explicit:
+        candidates.append(explicit)
+    path_env = env_map.get("PATH")
+    if path_env:
+        for name in _PYTHON_NAMES:
+            hit = shutil.which(name, path=path_env)
+            if hit:
+                candidates.append(hit)
+    dirs = search_dirs if search_dirs is not None else (_DEFAULT_PYTHON_DIRS if os.name != "nt" else ())
+    for d in dirs:
+        if not d.is_dir():
+            continue
+        for name in _PYTHON_NAMES:
+            hit = shutil.which(name, path=str(d))
+            if hit:
+                candidates.append(hit)
+    seen = set()
+    for cand in candidates:
+        norm = os.path.abspath(cand)
+        if norm in seen:
+            continue
+        seen.add(norm)
+        if _is_python312_executable(cand):
+            return cand
+    return None
+
+
+def _maybe_reexec_python312() -> Optional[int]:
+    """Re-exec under Python 3.12+ when invoked by an older system python3 (e.g. macOS /usr/bin/python3)."""
+    if tuple(sys.version_info[:2]) >= MIN_PYTHON or os.environ.get("_VERIFYSTACK_REEXEC") == "1":
+        return None
+    cand = _find_python312()
+    if not cand:
+        return None
+    child_env = dict(os.environ)
+    child_env["_VERIFYSTACK_REEXEC"] = "1"
+    argv = [cand, str(Path(__file__).resolve()), *sys.argv[1:]]
+    if os.name == "nt":
+        return subprocess.call(argv, env=child_env)
+    os.execve(cand, argv, child_env)
+    return None
 
 
 def _check_python_version(version_info: Optional[tuple] = None) -> Optional[int]:
@@ -191,6 +271,10 @@ def _check_python_version(version_info: Optional[tuple] = None) -> Optional[int]
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    if argv is None:
+        reexec_rc = _maybe_reexec_python312()
+        if reexec_rc is not None:
+            return reexec_rc
     ver_rc = _check_python_version()
     if ver_rc is not None:
         return ver_rc

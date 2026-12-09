@@ -1004,6 +1004,25 @@ class StopHookRenderTests(unittest.TestCase):
         unknown = {"state": "unknown", "problems": ["x"]}
         self.assertEqual(stop_hook.render("claude-code", unknown, True, {})[2], 2)  # fail closed when opted in
 
+    def test_antigravity_block_skips_non_normal_termination_reasons(self) -> None:
+        for reason in ("USER_CANCELED", "ERROR", "MAX_INVOCATIONS", "MAX_TOKEN_BUDGET_EXCEEDED"):
+            out, _, code = stop_hook.render("antigravity", self.NONE, True, {"terminationReason": reason})
+            self.assertEqual((json.loads(out), code), ({}, 0), reason)
+        for payload in ({}, {"terminationReason": "NO_TOOL_CALL"}):
+            out, _, code = stop_hook.render("antigravity", self.NONE, True, payload)
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(out)["decision"], "continue")
+
+    def test_status_passes_payload_cwd_to_subprocess(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(stop_hook.subprocess, "run") as m_run:
+                m_run.return_value = subprocess.CompletedProcess([], 0, stdout=b'{"state":"empty"}', stderr=b"")
+                res = stop_hook._status(cwd=tmp)
+                self.assertEqual(res["state"], "empty")
+                self.assertEqual(m_run.call_args.kwargs.get("cwd"), tmp)
+
 
 class NextCommandsTests(unittest.TestCase):
     def test_hook_next_commands_name_the_runner(self) -> None:
@@ -1035,6 +1054,26 @@ class NextCommandsTests(unittest.TestCase):
             self.assertEqual(res.start_error, "")
             self.assertEqual(res.exit_code, 0)
             self.assertEqual(res.stdout.decode("utf-8").strip(), "ok:hello")
+
+    def test_launch_exports_verifystack_python(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bindir = Path(tmp)
+            if os.name == "nt":
+                py_target = bindir / "env_target.py"
+                py_target.write_text("import os, sys; sys.stdout.write(os.environ.get('VERIFYSTACK_PYTHON', ''))\n", encoding="utf-8")
+                shim = bindir / "envcli.cmd"
+                shim.write_text(f'@"{sys.executable}" "%~dp0env_target.py"\r\n', encoding="utf-8")
+            else:
+                shim = bindir / "envcli"
+                shim.write_text(f"#!{sys.executable}\nimport os, sys\nsys.stdout.write(os.environ.get('VERIFYSTACK_PYTHON', ''))\n", encoding="utf-8")
+                shim.chmod(0o755)
+            with mock.patch.dict(os.environ, {"PATH": str(bindir) + os.pathsep + os.environ.get("PATH", "")}):
+                res = runner.launch(["envcli"], bindir, None, 30)
+            self.assertEqual(res.start_error, "")
+            self.assertEqual(res.exit_code, 0)
+            self.assertEqual(res.stdout.decode("utf-8"), sys.executable)
 
 
 if __name__ == "__main__":

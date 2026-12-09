@@ -820,6 +820,61 @@ class VerifyStackTests(unittest.TestCase):
         self.assertNotIn('"3.9"', ci_text)
         self.assertNotIn("ubuntu-24.04", ci_text)
 
+    def test_vs_reexecs_into_python312_when_invoked_by_older_python(self) -> None:
+        import vs as vs_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            search_dir = Path(td)
+            # Symlink/wrapper named python3.14 inside search_dir so discovery works without PATH.
+            if os.name == "nt":
+                cand = search_dir / "python3.14.bat"
+                cand.write_text(f'@"{sys.executable}" %*\r\n', encoding="utf-8")
+            else:
+                cand = search_dir / "python3.14"
+                cand.symlink_to(sys.executable)
+
+            found_env = vs_mod._find_python312(
+                env={"VERIFYSTACK_PYTHON": sys.executable, "PATH": ""},
+                search_dirs=(),
+            )
+            self.assertEqual(found_env, sys.executable)
+
+            found_dir = vs_mod._find_python312(env={"PATH": ""}, search_dirs=(search_dir,))
+            self.assertEqual(found_dir, str(cand))
+
+            self.assertIsNone(vs_mod._find_python312(env={"PATH": ""}, search_dirs=()))
+
+        stock_py3 = Path("/usr/bin/python3")
+        if stock_py3.is_file():
+            ver = subprocess.run(
+                [str(stock_py3), "-c", "import sys; print(int(sys.version_info < (3, 12)))"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if ver.returncode == 0 and ver.stdout.strip() == "1":
+                env = dict(os.environ, VERIFYSTACK_PYTHON=sys.executable)
+                env.pop("_VERIFYSTACK_REEXEC", None)
+                ok_proc = subprocess.run(
+                    [str(stock_py3), str(KIT_ROOT / "scripts" / "vs.py"), "--help"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(ok_proc.returncode, 0, ok_proc.stderr)
+
+                guard_env = dict(env, _VERIFYSTACK_REEXEC="1")
+                guard_proc = subprocess.run(
+                    [str(stock_py3), str(KIT_ROOT / "scripts" / "vs.py"), "--help"],
+                    env=guard_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(guard_proc.returncode, 3)
+                self.assertIn("Python 3.12+ is required", guard_proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
