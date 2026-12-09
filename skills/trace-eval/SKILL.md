@@ -1,6 +1,8 @@
 ---
+type: skill
 name: trace-eval
 description: Quantitative behavioral A/B evaluator built on generated verdicts and isolated replay trials (agent sees only the task, never the grader); automatically triggered whenever AGENTS.md, AGENTS.md-linked docs, harness profiles, or LLM models change.
+audience: [reasoning, researcher, verifier]
 ---
 
 # Skill: Behavioral Trace Evaluation (`trace-eval`)

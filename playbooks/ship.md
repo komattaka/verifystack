@@ -1,6 +1,9 @@
 ---
+type: playbook
 id: ship
 read_when: "Preparing a completed change for commit and push"
+title: "Ship Playbook (ship)"
+audience: [execution, verifier]
 ---
 
 # Playbook: Ship (`ship`)

@@ -1,7 +1,10 @@
 ---
+type: principle
 id: ledger-precedence
 read_when: "Before any architecture choice, refactor, or reversing an existing design behavior"
 enforcement: hard
+title: "Human Decision Ledger Takes Precedence"
+audience: [reasoning, execution, verifier, human]
 ---
 
 # Principle: Human Decision Ledger Takes Precedence

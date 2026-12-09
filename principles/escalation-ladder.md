@@ -1,7 +1,10 @@
 ---
+type: principle
 id: escalation-ladder
 read_when: "When a review or Layer 1 gate fails, or the same root cause comes back after a fix"
 enforcement: hard
+title: "Escalate by Ladder, Never by Brute Force"
+audience: [reasoning, execution, verifier]
 ---
 
 # Principle: Escalate by Ladder, Never by Brute Force

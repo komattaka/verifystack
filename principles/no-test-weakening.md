@@ -1,7 +1,10 @@
 ---
+type: principle
 id: no-test-weakening
 read_when: "Before modifying assertions, thresholds, skip flags, or CI/hook gates"
 enforcement: hard
+title: "Never Weaken Tests or Gates to Force Pass"
+audience: [execution, verifier]
 ---
 
 # Principle: Never Weaken Tests or Gates to Force Pass

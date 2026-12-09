@@ -1,6 +1,9 @@
 ---
+type: playbook
 id: investigate
 read_when: "Debugging an unfamiliar behavior or auditing an assumption before planning a change"
+title: "Investigate Playbook (investigate)"
+audience: [reasoning, researcher]
 ---
 
 # Playbook: Investigate (`investigate`)

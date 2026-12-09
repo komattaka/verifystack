@@ -1,7 +1,10 @@
 ---
+type: principle
 id: native-orchestrator-first
 read_when: "When deciding how to split work across agents, models or parallel runs"
 enforcement: soft
+title: "Use the Tool Native Orchestration; Define Only the Verifier"
+audience: [reasoning, execution]
 ---
 
 # Principle: Use the Tool's Native Orchestration; Define Only the Verifier

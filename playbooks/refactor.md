@@ -1,6 +1,9 @@
 ---
+type: playbook
 id: refactor
 read_when: "Restructuring code with zero intended behavior change"
+title: "Refactor Playbook (refactor)"
+audience: [execution, verifier]
 ---
 
 # Playbook: Refactor (`refactor`)

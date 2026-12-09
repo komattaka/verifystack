@@ -1,6 +1,8 @@
 ---
+type: skill
 name: clean-diff
 description: Safe slop-removal and diff hygiene pass (improved unslop) guarded by automatic test and revert-check parity re-verification so pruning never deletes real edge-case protection.
+audience: [execution, verifier]
 ---
 
 # Skill: Safe Diff Hygiene (`clean-diff`)

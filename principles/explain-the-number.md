@@ -1,7 +1,10 @@
 ---
+type: principle
 id: explain-the-number
 read_when: "Whenever reporting accuracy, latency, benchmark gains, or tuning numeric parameters"
 enforcement: hard
+title: "Explain the Number & Prevent Evaluation Leakage"
+audience: [reasoning, execution, researcher, verifier]
 ---
 
 # Principle: Explain the Number & Prevent Evaluation Leakage

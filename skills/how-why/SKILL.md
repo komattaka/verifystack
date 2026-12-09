@@ -1,6 +1,8 @@
 ---
+type: skill
 name: how-why
 description: Decision-Ledger-first codebase archaeology skill that traces how code runs and why it was built that way before anyone refactors or removes constraints.
+audience: [reasoning, researcher]
 ---
 
 # Skill: Decision-First Archaeology (`how-why`)

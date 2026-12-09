@@ -1,7 +1,10 @@
 ---
+type: principle
 id: independent-verifier
 read_when: "Before recording any verdict, choosing a verifier, or wiring a tool adapter or runner"
 enforcement: hard
+title: "The Verifier Is Independent by Construction"
+audience: [reasoning, execution, verifier]
 ---
 
 # Principle: The Verifier Is Independent by Construction

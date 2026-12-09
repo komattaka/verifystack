@@ -1,7 +1,10 @@
 ---
+type: principle
 id: no-silent-fallback
 read_when: "Whenever optional dependencies, models, external services, or strict config paths fail"
 enforcement: hard
+title: "No Silent Fallbacks"
+audience: [execution, verifier]
 ---
 
 # Principle: No Silent Fallbacks

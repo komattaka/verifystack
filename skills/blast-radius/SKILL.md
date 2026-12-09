@@ -1,6 +1,8 @@
 ---
+type: skill
 name: blast-radius
 description: Impact-range analyzer and shared-hub detector that inspects callers, contracts, and test gates, automatically escalating lightweight tasks when hub files are affected.
+audience: [reasoning, researcher, execution]
 ---
 
 # Skill: Blast-Radius & Hub Escalation (`blast-radius`)

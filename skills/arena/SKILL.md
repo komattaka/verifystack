@@ -1,6 +1,8 @@
 ---
+type: skill
 name: arena
 description: Controlled multi-approach bake-off skill for genuine architectural forks; evaluates isolated implementations with Layer 1 results and verdict comparison and merges the best insights without duplication.
+audience: [reasoning, execution, verifier]
 ---
 
 # Skill: Bounded Architecture Bake-Off (`arena`)

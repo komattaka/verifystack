@@ -297,6 +297,39 @@ class HonestyAndReadWhenTests(unittest.TestCase):
             sorted(validate_kit.extract_frontmatter(p.read_text(encoding="utf-8"))["id"] for p in (KIT_ROOT / "playbooks").glob("*.md")),
         )
 
+    def test_okf_frontmatter_and_bundle_index(self) -> None:
+        idx = validate_kit.extract_frontmatter((KIT_ROOT / "index.md").read_text(encoding="utf-8"))
+        self.assertEqual(idx.get("type"), "bundle")
+        self.assertTrue(idx.get("audience"))
+        for f in sorted((KIT_ROOT / "principles").glob("*.md")):
+            fm = validate_kit.extract_frontmatter(f.read_text(encoding="utf-8"))
+            self.assertEqual(fm.get("type"), "principle", f.name)
+            self.assertTrue(fm.get("title"), f.name)
+            self.assertTrue(fm.get("audience"), f.name)
+        for f in sorted((KIT_ROOT / "playbooks").glob("*.md")):
+            fm = validate_kit.extract_frontmatter(f.read_text(encoding="utf-8"))
+            self.assertEqual(fm.get("type"), "playbook", f.name)
+            self.assertTrue(fm.get("title"), f.name)
+            self.assertTrue(fm.get("audience"), f.name)
+        for f in sorted((KIT_ROOT / "skills").glob("*/SKILL.md")):
+            fm = validate_kit.extract_frontmatter(f.read_text(encoding="utf-8"))
+            self.assertEqual(fm.get("type"), "skill", f.parent.name)
+            self.assertTrue(fm.get("audience"), f.parent.name)
+
+    def test_validator_rejects_missing_or_wrong_okf_fields(self) -> None:
+        kit = self.kit_copy()
+        pr = kit / "principles" / "no-silent-fallback.md"
+        pr.write_text(pr.read_text(encoding="utf-8").replace("type: principle", "type: concept"), encoding="utf-8")
+        pb = kit / "playbooks" / "ship.md"
+        pb.write_text(pb.read_text(encoding="utf-8").replace("audience: [execution, verifier]\n", ""), encoding="utf-8")
+        sk = kit / "skills" / "verify" / "SKILL.md"
+        sk.write_text(sk.read_text(encoding="utf-8").replace("type: skill\n", ""), encoding="utf-8")
+        errors = validate_kit.check_frontmatter_schemas(kit)
+        joined = "\n".join(errors).replace("\\", "/")
+        self.assertIn("principles/no-silent-fallback.md invalid type 'concept'", joined)
+        self.assertIn("playbooks/ship.md missing frontmatter key 'audience'", joined)
+        self.assertIn("skills/verify/SKILL.md missing frontmatter key 'type'", joined)
+
     def test_validator_rejects_missing_read_when_and_old_trigger(self) -> None:
         kit = self.kit_copy()
         pr = kit / "principles" / "no-silent-fallback.md"

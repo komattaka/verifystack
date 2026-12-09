@@ -1,6 +1,8 @@
 ---
+type: skill
 name: verify
 description: Use before shipping any change. Runs the Layer 1 gate, has an independent verifier emit evidence-bound findings, and lets code (`vs verdict`) compute PASS, FAIL or INCONCLUSIVE for the exact patch-id. Do NOT use to score a change by opinion; the LLM never decides pass or fail.
+audience: [execution, verifier]
 ---
 
 # Skill: Verify (`verify`)

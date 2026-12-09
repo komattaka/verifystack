@@ -1,6 +1,9 @@
 ---
+type: playbook
 id: feature-planned
 read_when: "Planning a multi-module feature, shared hub contract edit or architectural change"
+title: "Planned Feature Playbook (feature-planned)"
+audience: [reasoning, execution, researcher, verifier]
 ---
 
 # Playbook: Planned Feature (`feature-planned`)

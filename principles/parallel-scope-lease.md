@@ -1,7 +1,10 @@
 ---
+type: principle
 id: parallel-scope-lease
 read_when: "Whenever running concurrent team edits or multi-session parallel AI sessions"
 enforcement: hard
+title: "Automatic Parallel Scope Lease & Hub Escalation"
+audience: [reasoning, execution]
 ---
 
 # Principle: Automatic Parallel Scope Lease & Hub Escalation

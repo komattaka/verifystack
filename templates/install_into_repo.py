@@ -137,6 +137,8 @@ def install_into_repo(
             shutil.copy2(src, dst)
 
     record_copy(kit_root / "AGENTS.md", vs_dir / "AGENTS.md")
+    if (kit_root / "index.md").is_file():
+        record_copy(kit_root / "index.md", vs_dir / "index.md")
     record_copy(profile_src, vs_dir / "profile.yaml")
 
     for subdir in MANAGED_DIRS:

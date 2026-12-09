@@ -178,12 +178,25 @@ def check_no_hardcoded_models(kit_root: Path) -> list[str]:
 
 def check_frontmatter_schemas(kit_root: Path) -> list[str]:
     errors: list[str] = []
+    index_md = kit_root / "index.md"
+    if index_md.is_file():
+        fm = extract_frontmatter(index_md.read_text(encoding="utf-8"))
+        for key in ("type", "title", "description", "audience"):
+            if not fm.get(key):
+                errors.append(f"index.md missing frontmatter key '{key}'")
+        if fm.get("type") and fm["type"] != "bundle":
+            errors.append(f"index.md invalid type '{fm['type']}' (expected bundle)")
+
     principles_dir = kit_root / "principles"
     for p_file in sorted(principles_dir.glob("*.md")):
         fm = extract_frontmatter(p_file.read_text(encoding="utf-8"))
-        for key in ("id", "read_when", "enforcement"):
+        for key in ("type", "id", "title", "audience", "read_when", "enforcement"):
             if not fm.get(key):
                 errors.append(f"{p_file.relative_to(kit_root)} missing frontmatter key '{key}'")
+        if fm.get("type") and fm["type"] != "principle":
+            errors.append(
+                f"{p_file.relative_to(kit_root)} invalid type '{fm['type']}' (expected principle)"
+            )
         if "trigger" in fm:
             errors.append(f"{p_file.relative_to(kit_root)} still has the old frontmatter key 'trigger'; it is now 'read_when'")
         if fm.get("enforcement") and fm["enforcement"] not in ("soft", "hard"):
@@ -194,9 +207,13 @@ def check_frontmatter_schemas(kit_root: Path) -> list[str]:
     playbooks_dir = kit_root / "playbooks"
     for pb_file in sorted(playbooks_dir.glob("*.md")) if playbooks_dir.is_dir() else []:
         fm = extract_frontmatter(pb_file.read_text(encoding="utf-8"))
-        for key in ("id", "read_when"):
+        for key in ("type", "id", "title", "audience", "read_when"):
             if not fm.get(key):
                 errors.append(f"{pb_file.relative_to(kit_root)} missing frontmatter key '{key}'")
+        if fm.get("type") and fm["type"] != "playbook":
+            errors.append(
+                f"{pb_file.relative_to(kit_root)} invalid type '{fm['type']}' (expected playbook)"
+            )
         if fm.get("id") and fm["id"] != pb_file.stem:
             errors.append(f"{pb_file.relative_to(kit_root)} id {fm['id']!r} must equal the file name {pb_file.stem!r}")
 
@@ -206,9 +223,13 @@ def check_frontmatter_schemas(kit_root: Path) -> list[str]:
         errors.append("No skills/*/SKILL.md files found")
     for s_file in skill_files:
         fm = extract_frontmatter(s_file.read_text(encoding="utf-8"))
-        for key in ("name", "description"):
+        for key in ("type", "name", "description", "audience"):
             if not fm.get(key):
                 errors.append(f"{s_file.relative_to(kit_root)} missing frontmatter key '{key}'")
+        if fm.get("type") and fm["type"] != "skill":
+            errors.append(
+                f"{s_file.relative_to(kit_root)} invalid type '{fm['type']}' (expected skill)"
+            )
     return errors
 
 

@@ -1,7 +1,10 @@
 ---
+type: principle
 id: prove-it-works
 read_when: "Before claiming any bugfix, feature, build, or refactor is complete"
 enforcement: hard
+title: "Prove It Works with Runtime Evidence"
+audience: [execution, verifier]
 ---
 
 # Principle: Prove It Works with Runtime Evidence

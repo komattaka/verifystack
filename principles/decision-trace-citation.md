@@ -1,7 +1,10 @@
 ---
+type: principle
 id: decision-trace-citation
 read_when: "Only when choosing between 2+ meaningful implementation alternatives or invoking a Hard Principle"
 enforcement: soft
+title: "Selective Decision & Principle Citation (Anti-Name-Dropping)"
+audience: [reasoning, execution]
 ---
 
 # Principle: Selective Decision & Principle Citation (Anti-Name-Dropping)

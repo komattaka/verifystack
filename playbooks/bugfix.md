@@ -1,6 +1,9 @@
 ---
+type: playbook
 id: bugfix
 read_when: "Fixing or reproducing a defect with a clear expected behavior and localized scope"
+title: "Bugfix Playbook (bugfix)"
+audience: [reasoning, execution, verifier]
 ---
 
 # Playbook: Bugfix (`bugfix`)

@@ -1,6 +1,9 @@
 ---
+type: playbook
 id: experiment
 read_when: "Tuning a model, scoring heuristic, latency or any change judged by a benchmark metric"
+title: "Experiment & Numeric Optimization Playbook (experiment)"
+audience: [reasoning, execution, researcher, verifier]
 ---
 
 # Playbook: Experiment & Numeric Optimization (`experiment`)

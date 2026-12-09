@@ -1,7 +1,10 @@
 ---
+type: principle
 id: minimal-surgical-diff
 read_when: "During any code edit or review"
 enforcement: soft
+title: "Minimal, Surgical Diffs (Less, but Better)"
+audience: [execution, verifier]
 ---
 
 # Principle: Minimal, Surgical Diffs (Less, but Better)

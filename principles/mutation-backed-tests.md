@@ -1,7 +1,10 @@
 ---
+type: principle
 id: mutation-backed-tests
 read_when: "When writing new test suites or modifying core algorithms / UI workflows"
 enforcement: soft
+title: "Tests Must Be Able to Fail (Soft Guideline)"
+audience: [execution, verifier]
 ---
 
 # Principle: Tests Must Be Able to Fail (Soft Guideline)
