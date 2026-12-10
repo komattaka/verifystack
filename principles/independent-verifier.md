@@ -39,5 +39,11 @@ verdict; the verifier only emits findings, and its independence is checked where
   action, or output the extractor cannot parse is INCONCLUSIVE, never PASS.
 - **Native self-checks do not count.** A tool's built-in loop where a planner reviews its
   own executor is `attested_by: self` at most, and INCONCLUSIVE at the `high` tier.
+- **R6 Report the attestation mode as recorded.** The final report describes the
+  verification by the `attested_by` in the verdict. With `attested_by: self` (an in-session
+  subagent or a self-run check) write "self-attested review (in-session subagent)", never
+  "independent". Only a verdict with `attested_by: vs` from `vs review --runner` may be
+  called independent. State what was checked and what was not (paths, probes, tier, skipped
+  categories).
 - **Adapters are convenience.** Tool hooks, subagent definitions and runner examples
   (`adapters/`) add earlier feedback; the guarantee is the core, the git hooks and CI.

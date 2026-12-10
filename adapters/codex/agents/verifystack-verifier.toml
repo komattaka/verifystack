@@ -4,7 +4,7 @@
 # `sandbox_mode` here does not override it, so this path is not read-only; the attested path is
 # `vs review --runner` with adapters/codex/runner.json.
 name = "verifystack-verifier"
-description = """Use when a change needs an independent review and you are given only the verifystack brief (`.verifystack/run/<patch-id>/brief.md`); returns evidence-bound findings JSON. Do NOT use for writing or fixing code, for reviewing in the author's own context, for deciding pass or fail, or in place of `vs review --runner` when the required tier is high."""
+description = """Use when a change needs a fresh-context review and you are given only the verifystack brief (`.verifystack/run/<patch-id>/brief.md`); returns evidence-bound findings JSON. Do NOT use for writing or fixing code, for reviewing in the author's own context, for deciding pass or fail, or in place of `vs review --runner` when the required tier is high."""
 # model = "gpt-6.2-sol"  # a `codex debug models` slug
 # model_reasoning_effort = "medium"
 developer_instructions = """

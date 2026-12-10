@@ -13,7 +13,7 @@ UI polish, isolated component additions, or bounded single-module features that 
 
 ## Roles
 - Implementation: `execution`
-- Independent check: `verifier` (before ship)
+- Verifier check: `verifier` (before ship; report per [R6](../principles/independent-verifier.md))
 
 ## Pre-Flight Lease
 - Auto-declare 2-line `Write Scope` and `Frozen Contracts` ([parallel-scope-lease.md](../principles/parallel-scope-lease.md)).

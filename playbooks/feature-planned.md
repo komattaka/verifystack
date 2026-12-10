@@ -15,7 +15,7 @@ Multi-module features, shared hub contract edits (schemas, global types, API con
 - Planning & Tradeoffs: `reasoning` (optionally [arena](../skills/arena/SKILL.md) when design forks diverge)
 - Impact Audit: `researcher`
 - Implementation: `execution`
-- Independent Audit: `verifier`
+- Verifier Audit: `verifier`
 
 ## Pre-Flight Lease
 - Inspect [blast-radius](../skills/blast-radius/SKILL.md) first.
@@ -26,7 +26,7 @@ Multi-module features, shared hub contract edits (schemas, global types, API con
 2. Write a concise 1-page plan with explicit **Completion Gates** and **Stop Conditions** (list exact Verification commands).
 3. If 2+ viable architectures exist without clear precedence, either present the fork to the user or run a bounded [arena](../skills/arena/SKILL.md) bake-off in isolated workspaces.
 4. Implement step-by-step, keeping diffs surgical and updating contract tests alongside each boundary change.
-5. Run [clean-diff](../skills/clean-diff/SKILL.md) and full [verify](../skills/verify/SKILL.md) (Layer 1, independent verifier findings, code-computed verdict).
+5. Run [clean-diff](../skills/clean-diff/SKILL.md) and full [verify](../skills/verify/SKILL.md) (Layer 1, verifier findings, code-computed verdict).
 
 ## Exit Gate
 - All plan Completion Gates verified **Measured**, Decision Ledger updated if a new human decision (`D-XXX`) was made, and [ship.md](ship.md) passes.

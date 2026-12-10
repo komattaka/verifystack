@@ -1,7 +1,7 @@
 ---
 type: skill
 name: verify
-description: Use before shipping any change. Runs the Layer 1 gate, has an independent verifier emit evidence-bound findings, and lets code (`vs verdict`) compute PASS, FAIL or INCONCLUSIVE for the exact patch-id. Do NOT use to score a change by opinion; the LLM never decides pass or fail.
+description: Use before shipping any change. Runs the Layer 1 gate, has a verifier emit evidence-bound findings, and lets code (`vs verdict`) compute PASS, FAIL or INCONCLUSIVE for the exact patch-id. Do NOT use to score a change by opinion; the LLM never decides pass or fail.
 audience: [execution, verifier]
 ---
 
@@ -39,6 +39,9 @@ audience: [execution, verifier]
 4. **Verdict.** For the in-session path, `vs verdict record --from findings.json --author-tool T --author-model M --author-tier TIER`
    validates the findings and writes `.verifystack/verdicts/<patch-id>.json` with
    `attested_by: self`. `vs verdict check` exits 0 only for a valid PASS on the current patch-id.
+5. **Report.** Describe the verification in the final report by the recorded `attested_by`: a
+   self-attested review (in-session subagent) is never called independent
+   ([R6](../../principles/independent-verifier.md)).
 
 ## How code decides
 - A finding is **CONFIRMED** (reproduced: `path`, `line`, a concrete `scenario` of 20+ characters,

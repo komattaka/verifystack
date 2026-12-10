@@ -403,11 +403,11 @@ class VerifyStackTests(unittest.TestCase):
     def test_verifier_brief_has_the_adversarial_procedure(self) -> None:
         text = (KIT_ROOT / "templates" / "verifier-brief.md").read_text(encoding="utf-8")
         for phrase in ("**Contract.**", "**Attack.**", "aliasing and mutation", "idempotency",
-                       "`None`", "only with a reproduction you ran", "`repro`"):
+                       "`None`", "only with a reproduction you ran", "`repro`", "fail-closed", "last-known-good"):
             self.assertIn(phrase, text)
         skill = (KIT_ROOT / "skills" / "verify" / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("runs probes that try to", skill)
-        self.assertLess(len(text.split()), 650)  # token discipline: the brief ships in every runner prompt
+        self.assertLess(len(text.split()), 720)  # token discipline: the brief ships in every runner prompt
 
     def test_init_project_unknown_domain_full_vs_light_tier(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

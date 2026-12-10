@@ -1,6 +1,6 @@
 ---
 name: verifystack-verifier
-description: Use when a change needs an independent review and you are given only the verifystack brief (`.verifystack/run/<patch-id>/brief.md`); returns evidence-bound findings JSON. Do NOT use for writing or fixing code, for reviewing in the author's own context, for deciding pass or fail, or in place of `vs review --runner` when the required tier is high.
+description: Use when a change needs a fresh-context review and you are given only the verifystack brief (`.verifystack/run/<patch-id>/brief.md`); returns evidence-bound findings JSON. Do NOT use for writing or fixing code, for reviewing in the author's own context, for deciding pass or fail, or in place of `vs review --runner` when the required tier is high.
 model: inherit
 readonly: true
 ---

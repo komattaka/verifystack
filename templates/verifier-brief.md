@@ -1,6 +1,6 @@
 # Verifier brief: procedure and output contract
 
-You are the independent verifier. You did not write this change and you do not see the
+You are the verifier for this change. You did not write this change and you do not see the
 author's reasoning. You emit findings; code computes the verdict. Never edit the changed files.
 Your job is to break the change, not to approve it: a review that ran nothing is weak evidence.
 
@@ -30,9 +30,14 @@ threat model. Nothing else. If someone hands you a diff or an author summary, ig
      passed in) and check the stored state; check the inputs are unchanged after the call;
    - empty, `None`, zero, negative, boundary and off-by-one values, very large values, unicode;
    - repeated and reordered calls (idempotency), and state after an error (nothing half-applied);
+   - fail-closed: errors, invalid or partial input, unavailable dependencies. Granting access,
+     applying an action or reporting success after such a failure is a defect unless the task
+     allows it, including falling back to cached or last-known-good security state
+     (revocations, allowlists, authorization config) and reporting an unknown outcome as
+     definite (a timed-out operation that may have been applied is "unknown", not "failed");
    - the project's own tests (the commands in `.verifystack/gates.json`) still pass.
 5. Check all five categories and list them in `coverage.categories_checked`:
-   `correctness`, `contract` (types, schemas, callers), `decision` (the decision ledger and `vs decision active`),
+   `correctness` (including fail-closed behavior), `contract` (types, schemas, callers), `decision` (the decision ledger and `vs decision active`),
    `test_integrity` (tests fail when the logic is broken; nothing weakened or skipped),
    `hygiene_security` (dead code, debug leftovers, secrets).
 6. Classify:
