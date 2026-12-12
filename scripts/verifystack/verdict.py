@@ -200,13 +200,14 @@ def strength_problems(
             )
         verifier["model"], verifier["effort"] = (launched or {}).get("model"), (launched or {}).get("effort")
 
-    def rank_of(side: Dict[str, Any], who: str, flag: str) -> Tuple[Optional[str], List[str]]:
+    def rank_of(side: Dict[str, Any], who: str, flag: Optional[str]) -> Tuple[Optional[str], List[str]]:
         model, effort = side.get("model"), side.get("effort")
-        fix = (
-            "add {model}/{effort} to the runner argv in gates.json so vs passes them (the verifier's own claim is not used)"
-            if who == "verifier" and attested
-            else f"pass {flag} with the effort it actually ran at"
-        )
+        if who == "verifier" and attested:
+            fix = "add {model}/{effort} to the runner argv in gates.json so vs passes them (the verifier's own claim is not used)"
+        elif flag:
+            fix = f"pass {flag} with the effort it actually ran at"
+        else:
+            fix = "that round was recorded without it, so it cannot be established"
         if not isinstance(model, str) or not model.strip():
             return None, [f"{who} model is missing or was not passed to the tool by the runner: it cannot be mapped to a strength rank; {fix}"]
         if not isinstance(effort, str) or not effort.strip():
@@ -230,7 +231,12 @@ def strength_problems(
     if required == "high" and v_rank is not None:  # R4: not weaker than the strongest author of any round
         authors: List[Tuple[str, Dict[str, Any]]] = [("author", author)]
         earlier = doc.get("earlier_authors")
-        if not isinstance(earlier, list):
+        if "earlier_authors" in doc and earlier is None:
+            problems.append(
+                "required tier high: the repository is on a detached HEAD, so the earlier rounds' authors are unknown: "
+                "check out a branch and re-run the review"
+            )
+        elif not isinstance(earlier, list):
             problems.append(
                 "required tier high: the earlier rounds' authors are not recorded in this verdict (recorded before v0.7?): "
                 "re-run the review"
@@ -238,7 +244,14 @@ def strength_problems(
         else:
             authors += [(f"round {i + 1} author", a if isinstance(a, dict) else {}) for i, a in enumerate(earlier)]
         for who, side in authors:
-            a_rank, a_problems = rank_of(side, who, "--author-effort")
+            if side.get("unreadable"):
+                problems.append(
+                    f"required tier high: the verdict file {side['unreadable']} cannot be read, so its round and author "
+                    "are unknown (fix or remove the file, then re-run the review)"
+                )
+                continue
+            flag = "--author-effort" if who == "author" else None
+            a_rank, a_problems = rank_of(side, who, flag)
             problems.extend(a_problems)
             if a_problems:
                 continue
@@ -268,14 +281,26 @@ def strength_problems(
     return problems
 
 
-def earlier_authors(repo_root: Path, branch: Optional[str], patch_id: str) -> List[Dict[str, Optional[str]]]:
-    """Model and effort of the author of each earlier failed round on the branch (since the last PASS).
+def earlier_authors(
+    repo_root: Path, branch: Optional[str], patch_id: str, not_after: Optional[str] = None
+) -> Optional[List[Dict[str, Optional[str]]]]:
+    """Model and effort of the author of each earlier failed round on this branch (since the last PASS).
 
-    Recorded in the verdict so R4 at ``high`` compares against the strongest author of any round. A verdict
-    file that cannot be read, so whose round cannot be established, becomes an unknown entry (INCONCLUSIVE
-    at ``high``), never a skipped one.
+    Recorded in the verdict so R4 at ``high`` compares against the strongest author of any round. ``None``
+    without a branch (detached HEAD): the earlier rounds cannot be established. A verdict file that cannot be
+    read becomes an unknown entry naming the file (INCONCLUSIVE at ``high``), never a skipped one, but only
+    when it is this branch's or its branch cannot be read; other branches' unreadable files are not this
+    branch's rounds. ``not_after`` (a ``created_at``) ignores verdicts recorded later, so ``verify`` can
+    recompute what was true when the verdict was recorded.
     """
-    rounds = [d for d in ladder.since_last_pass(ladder.history(repo_root, branch, patch_id)) if d.get("verdict") == "FAIL"]
+    if not branch:
+        return None
+
+    def keep(d: Dict[str, Any]) -> bool:
+        return not_after is None or str(d.get("created_at")) <= not_after
+
+    history = [d for d in ladder.history(repo_root, branch, patch_id) if keep(d)]
+    rounds = [d for d in ladder.since_last_pass(history) if d.get("verdict") == "FAIL"]
     out: List[Dict[str, Optional[str]]] = []
     for d in rounds:
         a = d.get("author") or {}
@@ -287,8 +312,12 @@ def earlier_authors(repo_root: Path, branch: Optional[str], patch_id: str) -> Li
             if path.stem == patch_id or path.name.endswith(".runner.json"):  # this verdict; attestation copies
                 continue
             _, other = _read_json(path)
-            if not isinstance(other, dict) or jsonschema_lite.validate(other, schema):
-                out.append({"model": None, "effort": None, "model_family": None})  # unreadable: round unknown
+            if isinstance(other, dict) and not jsonschema_lite.validate(other, schema):
+                continue  # readable: ladder.history already placed it (or its branch is another one)
+            other_branch = other.get("branch") if isinstance(other, dict) else None
+            if isinstance(other_branch, str) and other_branch != branch:
+                continue  # an unreadable file that still names another branch
+            out.append({"model": None, "effort": None, "model_family": None, "unreadable": path.name})
     return out
 
 
@@ -1050,6 +1079,10 @@ def verify(repo_root: Path, binding: patchid.Binding) -> CheckResult:
         problems.extend(attestation_problems(repo_root, doc, cfg))
 
     citer = Citations(repo_root, binding, stats.paths, cfg)
+    if "earlier_authors" in doc:  # recompute what was true at record time (R4 at high reads the stored list)
+        fresh_rounds = earlier_authors(repo_root, doc["branch"], patch, doc["created_at"])
+        if not jsonschema_lite.json_equal(fresh_rounds, doc["earlier_authors"]):
+            problems.append("stored earlier_authors does not match the branch's earlier verdicts: the verdict is stale or was edited")
     launched = attestation_launched(repo_root, doc, cfg) if doc["verifier"]["attested_by"] == "vs" else None
     strength = strength_problems(repo_root, doc, launched)
     outcome = compute(doc, cfg.gates_sha256, citer, strength)

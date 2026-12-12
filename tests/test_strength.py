@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from test_verdict import RepoCase, _finding  # noqa: E402
 from validate_kit import validate_kit  # noqa: E402
-from verifystack import findings, profiles, verdict  # noqa: E402
+from verifystack import findings, profiles, runner, verdict  # noqa: E402
 
 PROFILE_NAMES = ("generic", "antigravity", "claude-code", "codex", "grok-build")
 
@@ -277,6 +277,29 @@ class KitDefaultIntegrityTests(StrengthCase):
             self.assertTrue(any("does not match profiles/grok-build.yaml" in e for e in errors), errors)
 
 
+class PassedPlaceholderTests(unittest.TestCase):
+    def test_a_placeholder_counts_only_as_the_value_of_its_flag(self) -> None:
+        for argv, expect in (
+            (["t", "--model", "{model}", "--effort", "{effort}"], {"model", "effort"}),
+            (["t", "--model={model}", "--effort={effort}"], {"model", "effort"}),
+            (["t", "-m", "{model}", "-c", 'model_reasoning_effort="{effort}"'], {"model", "effort"}),
+            (["t", "--note={model}", "--cwd", "{effort}"], set()),
+            (["t", "echo", "{model}", "{effort}"], set()),
+            (["t", "--model", "x", "--label", "{model}"], set()),
+            (["t", "--model", "{model}", "--tag", "{effort}"], {"model"}),
+            (["t", "--config", "other_key={effort}"], set()),
+        ):
+            with self.subTest(argv):
+                self.assertEqual(runner.passed_placeholders(argv), expect)
+
+    def test_the_shipped_adapters_pass_what_their_docs_say(self) -> None:
+        expected = {"claude-code": {"model", "effort"}, "codex": {"model", "effort"},
+                    "antigravity": {"model", "effort"}, "grok-build": set()}
+        for tool, want in expected.items():
+            cfg = json.loads((KIT_ROOT / "adapters" / tool / "runner.json").read_text(encoding="utf-8"))
+            self.assertEqual(runner.passed_placeholders(cfg["argv"]), want, tool)
+
+
 class RepositoryOverrideTests(StrengthCase):
     def with_override(self, strength_lines: str) -> str:
         text = _profile_text()
@@ -496,11 +519,51 @@ class StrengthEndToEndTests(RepoCase):
         proc = self.record_round(("sonnet", "medium"), ("opus", "max"))
         self.assertNotIn("below the round 1 author", self.out_text(proc))  # (still INCONCLUSIVE: self-attested at high)
 
-    def test_an_unreadable_verdict_file_is_an_unknown_earlier_round(self) -> None:
-        (self.repo / ".verifystack" / "verdicts").mkdir(parents=True, exist_ok=True)
-        (self.repo / ".verifystack" / "verdicts" / "junk.json").write_text("{not json", encoding="utf-8")
+    def test_an_unreadable_verdict_file_is_an_unknown_earlier_round_unless_it_names_another_branch(self) -> None:
+        vdir = self.repo / ".verifystack" / "verdicts"
+        vdir.mkdir(parents=True, exist_ok=True)
+        (vdir / "junk.json").write_text("{not json", encoding="utf-8")  # branch unknown: counted
+        (vdir / "mine.json").write_text('{"branch": "feature"}', encoding="utf-8")  # unreadable, this branch: counted
+        (vdir / "other.json").write_text('{"branch": "elsewhere"}', encoding="utf-8")  # another branch: not this one's round
+        (vdir / "abc.runner.json").write_text("{}", encoding="utf-8")  # an attestation copy, not a verdict
         self.assertEqual(self.record_with("sonnet", "medium").returncode, 0)  # not needed below high
-        self.assertEqual(self.verdict_doc()["earlier_authors"], [{"model": None, "effort": None, "model_family": None}])
+        unknown = {"model": None, "effort": None, "model_family": None}
+        self.assertEqual(self.verdict_doc()["earlier_authors"],
+                         [dict(unknown, unreadable="junk.json"), dict(unknown, unreadable="mine.json")])
+
+    def test_an_unreadable_file_is_named_at_high_and_a_detached_head_is_inconclusive(self) -> None:
+        self.write(".verifystack/gates.json", b'{"quality_gate_commands": [], "verdict": {"high_risk_paths": ["src/**"]}}\n')
+        self.commit("high-risk paths")
+        self.gate()
+        vdir = self.repo / ".verifystack" / "verdicts"
+        vdir.mkdir(parents=True, exist_ok=True)
+        (vdir / "junk.json").write_text("{not json", encoding="utf-8")
+        proc = self.record_round(("opus", "high"), ("opus", "high"))
+        self.assertIn("the verdict file junk.json cannot be read", self.out_text(proc))
+        self.assertNotIn("--author-effort", self.out_text(proc).split("junk.json")[1].split("\n")[0])
+        (vdir / "junk.json").unlink()
+        self.git("checkout", "-q", "--detach")
+        proc = self.record_round(("opus", "high"), ("opus", "high"))
+        self.assertEqual(proc.returncode, 2, self.out_text(proc))
+        self.assertIsNone(self.verdict_doc()["earlier_authors"])
+        self.assertIn("detached HEAD", self.out_text(proc))
+
+    def test_check_recomputes_the_earlier_rounds(self) -> None:
+        self.write(".verifystack/gates.json", b'{"quality_gate_commands": [], "verdict": {"high_risk_paths": ["src/**"]}}\n')
+        self.commit("high-risk paths")
+        self.gate()
+        self.record_round(("opus", "max"), ("opus", "max"), [_finding(status="CONFIRMED", path="src/rate.py", line=1)])
+        self.write("src/rate.py", b"def rate(x):\n    return round(x, 3)\n")
+        self.commit("fix")
+        self.gate()
+        self.record_round(("sonnet", "medium"), ("opus", "high"))
+        path = self.repo / ".verifystack" / "verdicts" / f"{self.patch_id()}.json"
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        doc["earlier_authors"] = []  # hide the strong round
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        chk = self.check()
+        self.assertEqual(chk.returncode, 2, self.out_text(chk))
+        self.assertIn("stored earlier_authors does not match", self.out_text(chk))
 
     def test_the_review_flags_carry_effort(self) -> None:
         help_text = self.out_text(self.vs("review", "--help"))

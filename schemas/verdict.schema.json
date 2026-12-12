@@ -55,8 +55,8 @@
       }
     },
     "earlier_authors": {
-      "description": "Author model/effort of each earlier failed round on the branch (R4 at high compares with the strongest); null = unknown.",
-      "type": "array",
+      "description": "Author model/effort of each earlier failed round on the branch (R4 at high compares with the strongest); null = unknown (the whole value null: detached HEAD); unreadable names a verdict file that could not be read.",
+      "type": ["array", "null"],
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -64,7 +64,8 @@
         "properties": {
           "model": {"type": ["string", "null"]},
           "effort": {"type": ["string", "null"]},
-          "model_family": {"type": ["string", "null"]}
+          "model_family": {"type": ["string", "null"]},
+          "unreadable": {"type": "string", "minLength": 1}
         }
       }
     },

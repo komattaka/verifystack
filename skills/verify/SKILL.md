@@ -44,6 +44,13 @@ audience: [execution, verifier]
    self-attested review (in-session subagent) is never called independent
    ([R6](../../principles/independent-verifier.md)).
 
+## Limits of the strength check
+- An attested run is judged by the model and effort vs passed to the tool, so the runner argv must hand
+  `{model}` and `{effort}` to the tool's own model/effort flags. The `grok-build` adapter cannot (no
+  documented effort flag), so its attested runs are INCONCLUSIVE; at the `high` tier use another adapter.
+- The `generic` profile maps only the placeholder model `default`, and an attested run needs the profile
+  harness to equal the runner tool, so `generic` cannot produce an attested PASS at `high`.
+
 ## How code decides
 - A finding is **CONFIRMED** (reproduced: `path`, `line`, a concrete `scenario` of 20+ characters,
   and the `repro` command, exit and output) or **PLAUSIBLE** (a suspicion, recorded, never blocking).

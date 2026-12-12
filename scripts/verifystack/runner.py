@@ -187,6 +187,33 @@ def launch_tiers(repo_root: Path, rcfg: RunnerConfig) -> Dict[str, Dict[str, str
         raise verdict.ConfigError(exc.message, exc.hint) from exc
 
 
+_MODEL_FLAGS = ("--model", "-m")
+_EFFORT_FLAGS = ("--effort", "--reasoning-effort")
+_EFFORT_CONFIG = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*effort=[\"']?\{effort\}[\"']?\Z")
+
+
+def passed_placeholders(argv: List[str]) -> set:
+    """Which of ``model`` and ``effort`` the argv really hands to the tool (a launch fact vs may record).
+
+    ``{model}`` counts only as the value of a model flag (``--model``/``-m``, as the next token or
+    ``--model={model}``); ``{effort}`` only as the value of an effort flag (``--effort``,
+    ``--reasoning-effort``) or of a config key ending in ``effort`` (``-c key="{effort}"``). A placeholder
+    anywhere else (a note, another flag, a positional argument) tells the tool nothing, so it is not recorded.
+    """
+    out = set()
+    for i, token in enumerate(argv):
+        prev = argv[i - 1] if i else ""
+        if (token == "{model}" and prev in _MODEL_FLAGS) or token in tuple(f"{f}={{model}}" for f in _MODEL_FLAGS):
+            out.add("model")
+        if (
+            (token == "{effort}" and prev in _EFFORT_FLAGS)
+            or token in tuple(f"{f}={{effort}}" for f in _EFFORT_FLAGS)
+            or (prev in ("-c", "--config") and _EFFORT_CONFIG.match(token))
+        ):
+            out.add("effort")
+    return out
+
+
 def render_argv(template: List[str], values: Dict[str, Optional[str]]) -> List[str]:
     """Substitute placeholders. A placeholder whose value is unknown is a config error."""
     out: List[str] = []
@@ -934,8 +961,8 @@ def run(
         if rcfg.effort_from_slug and launch_model:
             launch_effort = reconcile_effort(launch_model, launch_effort)  # never a conflicting model/effort pair
         # Record only what vs actually passes to the tool: a profile tier names a model and effort, but the
-        # launched tool uses them only through {model}/{effort} (or an effort carried by the slug).
-        used = {m.group(1) for token in rcfg.argv for m in _PLACEHOLDER.finditer(token)}
+        # launched tool uses them only as the value of its model/effort flag (or an effort carried by the slug).
+        used = passed_placeholders(rcfg.argv)
         rec_model = launch_model if spec and "model" in used else None
         slug_effort = bool(rcfg.effort_from_slug and rec_model and _EFFORT_SUFFIX.search(rec_model))
         rec_effort = launch_effort if spec and ("effort" in used or slug_effort) else None

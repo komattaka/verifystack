@@ -17,6 +17,13 @@ document and any other exit or shape is INCONCLUSIVE. There is no read-only flag
 read-only shell commands and your test commands, so the verifier can run probes; the
 disposable worktree is the write isolation. Do not add `--always-approve`.
 
+**Strength check.** The runner passes neither `{model}` nor `{effort}`: the headless page documents `-m`
+but no effort flag, and the profile's `default` model is not a value to hand to `-m`. So vs cannot
+record what the verifier ran at, and `vs verdict check` returns INCONCLUSIVE for an attested
+grok-build run, at every tier (it needs a known model and effort; at `high` the verifier must also
+be known to be at least the author). Add `-m {model}` and an effort flag to `runner.json` once the
+CLI documents them and the profile names real models; until then use another adapter for the `high` tier.
+
 **Subagent**: `readonly: true` (documented); `effort` goes in `model` as
 `<model>[effort=high]`. It is `attested_by: self`.
 

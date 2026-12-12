@@ -45,7 +45,9 @@ verdict; the verifier only emits findings, and its independence is checked where
   `--author-effort`) are self-reported, so R4 at `high` compares against what the author claims.
   A self-attested light or standard verifier's model and effort (`--verifier-effort`) are
   self-reported too; only an `attested_by: vs` run uses the model and effort vs passed to the
-  tool, and only those its runner argv passes (`{model}`, `{effort}`). The kit default
+  tool, and only those its runner argv passes as the value of its model/effort flag. The `generic`
+  profile cannot produce an attested PASS at `high` (its harness never equals a runner tool), and the
+  `grok-build` adapter passes no model or effort, so its attested runs are INCONCLUSIVE. The kit default
   profile is trusted only while its sha256 equals the one compiled into the core: reinstall
   the kit if `vs verdict check` reports a mismatch.
 - **Threat model.** The author agent is honest but careless: printed remedies and shortcuts
