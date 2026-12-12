@@ -28,9 +28,10 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import decisions, findings, jsonschema_lite, patchid, profiles, verdict
 from .decisions import GENESIS, StoreError, canonical
@@ -58,6 +59,7 @@ _KIND_FIELDS = {
     "merge": ("change_id", "patch_id", "merged_sha", "escape_detection"),
     "escape": ("change_id", "source", "ref"),
 }
+_OPTIONAL_FIELDS = {"round": ("reviewed",)}  # absent on lines written before the field existed
 _NULLABLE_CHANGE = ("round", "merge")
 
 
@@ -79,7 +81,8 @@ def semantic_errors(record: Dict[str, Any]) -> List[str]:
     """Rules the schema subset cannot express (the record is already schema-valid)."""
     kind = record["kind"]
     errors = [f"{kind} line lacks {key}" for key in _KIND_FIELDS[kind] if key not in record]
-    stray = [k for k in record if k not in _KIND_FIELDS[kind] and k not in ("schema", "kind", "created_at", "prev_sha256")]
+    allowed = _KIND_FIELDS[kind] + _OPTIONAL_FIELDS.get(kind, ()) + ("schema", "kind", "created_at", "prev_sha256")
+    stray = [k for k in record if k not in allowed]
     errors += [f"{kind} line must not carry {key}" for key in stray]
     if "change_id" in record and record["change_id"] is None and kind not in _NULLABLE_CHANGE:
         errors.append(f"{kind} line needs a change_id")
@@ -370,6 +373,7 @@ def record_round(root: Path, doc: Dict[str, Any], cost: Optional[Dict[str, Any]]
                 patch_id=doc["patch_id"],
                 verdict_sha256=hashlib.sha256(raw).hexdigest(),
                 verdict=doc["verdict"],
+                reviewed=doc["verdict"] in ("PASS", "FAIL") and bool((doc.get("findings_document") or {}).get("valid")),
                 author={"model": author.get("model"), "effort": author.get("effort")},
                 attested_by=doc["verifier"]["attested_by"],
                 confirmed=finals.count("CONFIRMED"),
@@ -408,25 +412,78 @@ def _git(root: Path, *args: str) -> Tuple[int, str]:
     return rc, out.strip()
 
 
+_PYTHON = re.compile(r"^(python[0-9.]*|py)$")
+ESCAPE_HOOKS = ("post-merge", "post-commit")
+ESCAPE_CI_FILES = (".gitlab-ci.yml", "azure-pipelines.yml", "Jenkinsfile")
+ESCAPE_REQUIRED = ("--change-id", "--source")
+ESCAPE_REFUSED = ("--help", "-h")
+
+
+_CONTROL = {"||", "&&", ";", "|", "&"}
+
+
+def runs_vs_command(line: str, words: Sequence[str], required_flags: Sequence[str] = (), refused_flags: Sequence[str] = ()) -> bool:
+    """True when ``line`` is a shell or CI command line that runs ``vs <words>`` (``routing escape``).
+
+    The program is ``vs`` / ``vs.py`` itself or ``python``, ``python3.x`` or ``py`` (with flags) running it; a
+    comment, an ``echo`` of the text, or the words appearing anywhere else on the line do not count. The command's own
+    arguments (up to the first ``||``, ``&&``, ``;`` or ``|``) must carry every ``required_flags`` (as ``--flag`` or
+    ``--flag=value``) and none of ``refused_flags``. This is a static reading of the text: it cannot tell that the
+    command really runs, that the step is reachable or that its values are real.
+    """
+    text = line.strip()
+    if not text or text.startswith("#"):
+        return False
+    for prefix in ("- ", "run:"):
+        if text.startswith(prefix):
+            text = text[len(prefix):].strip()
+    try:
+        lexer = shlex.shlex(text, posix=False)  # keeps Windows backslashes in paths
+        lexer.whitespace_split = True
+        lexer.commenters = "#"
+        tokens = [t.strip("\"'") for t in lexer]
+    except ValueError:
+        return False
+
+    def base(token: str) -> str:
+        return re.split(r"[\\/]", token)[-1]
+
+    for i, token in enumerate(tokens[:4]):
+        if base(token) in ("vs", "vs.py"):
+            head = tokens[:i]
+            starts_ok = i == 0 or (_PYTHON.match(base(head[0])) and all(h.startswith("-") for h in head[1:]))
+            if not starts_ok or list(tokens[i + 1:i + 1 + len(words)]) != list(words):
+                return False
+            args: List[str] = []
+            for t in tokens[i + 1 + len(words):]:
+                if t in _CONTROL or t.endswith(";"):
+                    break
+                args.append(t)
+            names = {a.split("=", 1)[0] for a in args}
+            return all(f in names for f in required_flags) and not any(f in names for f in refused_flags)
+    return False
+
+
 def escape_detection_active(root: Path) -> bool:
-    """A post-merge hook or a CI file that runs ``vs routing link`` is configured."""
+    """An escape writer is configured: a git ``post-merge``/``post-commit`` hook or a CI file has a command line
+    that runs ``vs routing escape`` with ``--change-id`` and ``--source`` and without ``--help`` (see
+    ``runs_vs_command``). Nothing else counts, and nothing is inferred: without one, a merged change's escape status is
+    unknown (``inactive``), never clean. Known limit: this is a static reading of the files; it does not prove the step
+    runs, is reachable, or passes real values.
+    """
+    paths: List[Path] = []
     rc, hooks_dir = _git(root, "rev-parse", "--git-path", "hooks")
     if rc == 0 and hooks_dir:
+        paths += [Path(root) / hooks_dir / name for name in ESCAPE_HOOKS]
+    paths += sorted((Path(root) / ".github" / "workflows").glob("*.y*ml"))
+    paths += [Path(root) / name for name in ESCAPE_CI_FILES]
+    for path in paths:
         try:
-            text = (Path(root) / hooks_dir / "post-merge").read_text(encoding="utf-8", errors="replace")
-            if "routing" in text and "vs" in text:
-                return True
-        except OSError:
-            pass
-    candidates = list((Path(root) / ".github" / "workflows").glob("*.y*ml")) + [
-        Path(root) / n for n in (".gitlab-ci.yml", "azure-pipelines.yml", "Jenkinsfile")
-    ]
-    for path in candidates:
-        try:
-            if "routing link" in path.read_text(encoding="utf-8", errors="replace"):
-                return True
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
             continue
+        if any(runs_vs_command(line, ("routing", "escape"), ESCAPE_REQUIRED, ESCAPE_REFUSED) for line in lines):
+            return True
     return False
 
 
@@ -601,6 +658,10 @@ def run(cwd: Path, args: Any) -> int:
         try:
             if cmd == "check":
                 return cmd_check(root)
+            if cmd == "report":
+                from . import routing_report
+
+                return routing_report.run(cwd, args)
             if cmd == "assign":
                 return cmd_assign(root, cwd, args)
             if cmd == "link":

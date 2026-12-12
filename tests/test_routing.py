@@ -401,6 +401,105 @@ class EmptyPatchTests(RoutingCase):
         self.assertIsNone(routing.find_merge(self.repo, vdoc, "main"))
 
 
+class EscapeDetectionTests(RoutingCase):
+    def test_only_a_configured_escape_writer_makes_detection_active(self) -> None:
+        for line, expected in (
+            ("python3 .verifystack/scripts/vs.py routing escape --change-id X --source audit --ref r", True),
+            ("- run: python3 .verifystack/scripts/vs.py routing escape --change-id X --source revert --ref r", True),
+            ("py -3 .verifystack\\scripts\\vs.py routing escape --change-id X --source audit --ref r", True),
+            ("vs routing escape --change-id=X --source=audit --ref r", True),
+            ("run: .verifystack/scripts/vs.py routing escape --change-id X --source audit --ref r || true", True),
+            ("python3 vs.py routing escape --help", False),
+            ("python3 vs.py routing escape --help || true", False),
+            ("python3 vs.py routing escape -h", False),
+            ("python3 vs.py routing escape --change-id X --source audit --ref r --help", False),
+            ("python3 vs.py routing escape --change-id X", False),  # no --source
+            ("python3 vs.py routing escape --source audit", False),  # no --change-id
+            ("python3 vs.py routing escape || true", False),
+            ("python3 vs.py routing escape; echo --change-id X --source audit", False),  # flags of another command
+            ("python3 vs.py routing escape && python3 vs.py routing check --change-id X --source a", False),
+            ("# python3 .verifystack/scripts/vs.py routing escape", False),
+            ("echo 'python3 vs.py routing escape'", False),
+            ("python3 .verifystack/scripts/vs.py routing link", False),  # link is not an escape writer
+            ("python3 notes.py routing escape", False),
+            ("grep -r 'routing escape' docs", False),
+            ("python3 vs.py routing check", False),
+            ("python3 vs.py routing escapes", False),
+            ("run: |", False),
+        ):
+            with self.subTest(line):
+                self.assertEqual(
+                    routing.runs_vs_command(line, ("routing", "escape"), routing.ESCAPE_REQUIRED, routing.ESCAPE_REFUSED),
+                    expected)
+
+    def test_detection_is_decided_from_configured_commands_not_from_any_mention(self) -> None:
+        self.assertFalse(routing.escape_detection_active(self.repo))
+        self.write(".github/workflows/ci.yml", b"jobs:\n  v:\n    steps:\n      - run: python3 vs.py routing link\n"
+                   b"      # routing escape would go here\n      - run: echo routing escape\n")
+        self.write("docs/notes.md", b"run vs routing escape after a revert\n")
+        self.assertFalse(routing.escape_detection_active(self.repo))
+        self.write(".github/workflows/ci.yml", b"jobs:\n  v:\n    steps:\n      - run: |\n"
+                   b"          python3 .verifystack/scripts/vs.py routing escape --change-id X --source revert --ref r\n")
+        self.assertTrue(routing.escape_detection_active(self.repo))
+        (self.repo / ".github" / "workflows" / "ci.yml").unlink()
+        hook = Path(self.git("rev-parse", "--git-path", "hooks"))
+        hook = hook if hook.is_absolute() else self.repo / hook
+        hook.mkdir(parents=True, exist_ok=True)
+        (hook / "post-merge").write_text("#!/bin/sh\npython3 .verifystack/scripts/vs.py routing escape --change-id X --source audit --ref r\n")
+        self.assertTrue(routing.escape_detection_active(self.repo))
+
+    def test_link_records_inactive_without_a_writer(self) -> None:
+        self.write(".github/workflows/ci.yml", b"jobs:\n  v:\n    steps:\n      - run: python3 .verifystack/scripts/vs.py routing link\n")
+        self.commit("ci that only links")
+        self.gate()
+        self.record()
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--ff-only", "feature")
+        self.assertEqual(self.vs("routing", "link", "--base", "main").returncode, 0)
+        self.assertEqual(self.lines()[-1]["escape_detection"], "inactive")
+
+    def test_a_help_or_incomplete_escape_line_in_ci_does_not_activate_detection(self) -> None:
+        for body in (b"python3 .verifystack/scripts/vs.py routing escape --help || true",
+                     b"python3 .verifystack/scripts/vs.py routing escape --change-id X",
+                     b"python3 .verifystack/scripts/vs.py routing escape --source audit"):
+            self.write(".github/workflows/ci.yml", b"jobs:\n  v:\n    steps:\n      - run: " + body + b"\n")
+            with self.subTest(body):
+                self.assertFalse(routing.escape_detection_active(self.repo))
+
+
+class ReviewedFieldTests(RoutingCase):
+    def test_a_real_findings_document_is_reviewed_pass_or_fail(self) -> None:
+        self.assertEqual(self.record().returncode, 0)
+        self.write("src/extra.py", b"y = 3\n")
+        self.commit("change")
+        self.gate()
+        proc = self.record(items=[_finding(status="CONFIRMED", path="src/rate.py", line=1)])
+        self.assertEqual(proc.returncode, 1, self.out_text(proc))
+        self.assertEqual([(r["verdict"], r["reviewed"]) for r in self.lines()], [("PASS", True), ("FAIL", True)])
+
+    def test_unparseable_findings_are_not_reviewed(self) -> None:
+        bad = self.out / "bad.json"
+        bad.write_text("{not json", encoding="utf-8")
+        proc = self.vs("verdict", "record", "--from", str(bad), "--author-tool", "fake", "--author-model", "sonnet",
+                       "--author-tier", "standard", "--author-effort", "medium", "--verifier-effort", "medium", "--base", "main")
+        self.assertEqual(proc.returncode, 2, self.out_text(proc))
+        (line,) = self.lines()
+        self.assertEqual((line["verdict"], line["reviewed"], line["confirmed"]), ("INCONCLUSIVE", False, 0))
+        self.assertEqual(self.check().returncode, 0)
+
+    def test_a_line_without_the_field_is_still_valid_and_a_non_boolean_is_not(self) -> None:
+        schema = routing.load_schema()
+        rnd = {"schema": routing.SCHEMA_ID, "kind": "round", "created_at": "2026-01-01T00:00:00Z", "prev_sha256": "0" * 64,
+               "change_id": None, "round": 1, "patch_id": "a" * 40, "verdict_sha256": "b" * 64, "verdict": "PASS",
+               "author": {"model": None, "effort": None}, "attested_by": "self", "confirmed": 0, "plausible": 0,
+               "cost": {"source": "unknown", "usd": None}}
+        self.assertEqual(routing.validate_record(rnd, schema), [])
+        self.assertEqual(routing.validate_record(dict(rnd, reviewed=True), schema), [])
+        self.assertTrue(routing.validate_record(dict(rnd, reviewed="yes"), schema))
+        self.assertTrue(routing.validate_record(dict(rnd, kind="escape", change_id="a" * 16, source="audit", ref="x",
+                                                     reviewed=True), schema))  # not a round: the field is a stray
+
+
 class LinkAndEscapeTests(RoutingCase):
     def test_link_records_a_fast_forward_merge_once(self) -> None:
         self.assign()
@@ -424,7 +523,7 @@ class LinkAndEscapeTests(RoutingCase):
         self.assertEqual(self.check().returncode, 0)
 
     def test_link_finds_a_squash_merge_and_reports_active_escape_detection(self) -> None:
-        self.write(".github/workflows/ci.yml", b"jobs:\n  v:\n    steps:\n      - run: python3 .verifystack/scripts/vs.py routing link\n")
+        self.write(".github/workflows/ci.yml", b"jobs:\n  v:\n    steps:\n      - run: python3 .verifystack/scripts/vs.py routing escape --change-id X --source audit --ref r\n")
         self.commit("ci")
         self.gate()
         self.record()

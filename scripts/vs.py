@@ -145,8 +145,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ci = sub.add_parser("ci", help="CI: vs gate --full, plus vs verdict check when verdict.storage is committed")
     p_ci.add_argument("--base", default=None, help="base ref (default resolution in design §3.2)")
 
-    p_rt = sub.add_parser("routing", help="measured-routing telemetry: assign|link|escape|check (design v0.7)")
-    rsub = p_rt.add_subparsers(dest="routing_command", metavar="<assign|link|escape|check>", parser_class=_Parser)
+    p_rt = sub.add_parser("routing", help="measured-routing telemetry: assign|link|escape|check|report (design v0.7)")
+    rsub = p_rt.add_subparsers(dest="routing_command", metavar="<assign|link|escape|check|report>", parser_class=_Parser)
     rsub.required = True
     p_asg = rsub.add_parser("assign", help="at dispatch: print and record the assignment (change id, model, effort) for a brief")
     p_asg.add_argument("--brief", required=True, metavar="FILE")
@@ -161,6 +161,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_esc.add_argument("--source", required=True, choices=("promote-feedback", "revert", "audit"))
     p_esc.add_argument("--ref", required=True, help="a PR number, commit sha or audit id")
     rsub.add_parser("check", help="verify the chain, the schema and each verdict_sha256 (0 ok, 1 problems, 2 broken)")
+    p_rep = rsub.add_parser("report", help="read-only metrics per cell with credible intervals (0 report, 2 broken or unreadable data)")
+    p_rep.add_argument("--json", action="store_true")
+    p_rep.add_argument("--window-days", type=int, default=90, help="only changes assigned in the last N days (default 90)")
+    p_rep.add_argument("--lag-days", type=int, default=30, help="a merge is mature for the escape rate after N days (default 30)")
+    p_rep.add_argument("--abandon-days", type=int, default=14, help="no merge within N days is abandonment (default 14)")
 
     p_dec = sub.add_parser("decision", help="human decisions as data: add (human at a terminal only)|list|show|active|check")
     dsub = p_dec.add_subparsers(dest="decision_command", metavar="<add|list|show|active|check>", parser_class=_Parser)

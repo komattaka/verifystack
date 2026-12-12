@@ -53,6 +53,24 @@ audience: [execution, verifier]
 - After the merge, `vs routing link` records which PASS reached the base branch; `vs routing escape
   --change-id ID --source promote-feedback|revert|audit --ref REF` records a defect that escaped.
   `vs routing check` verifies the chain and each stored verdict (exit 0 ok, 1 problems, 2 broken).
+  A merged change's escape status is known only when an escape writer is configured: a `post-merge` or
+  `post-commit` git hook, or a CI file (`.github/workflows/*.yml`, `.gitlab-ci.yml`, `azure-pipelines.yml`,
+  `Jenkinsfile`), with an uncommented command line that runs `vs routing escape` with `--change-id` and
+  `--source` and without `--help` (directly or through `python`/`py`). This is a static reading of the text and a
+  known limit: it does not prove the step runs. Merely mentioning it, `--help`, or `routing link` alone, does not count; without one the `merge` line says
+  `escape_detection: inactive` and the change is reported as unknown, never as clean.
+- `vs routing report [--json] [--window-days 90] [--lag-days 30] [--abandon-days 14]` is read-only. It runs the
+  chain check first (a broken chain or invalid line is exit 2 with no output; an empty store is an empty report,
+  exit 0). Per cell (role, assigned model, assigned effort, task class, area; a change in k areas counts 1/k in each)
+  and per tier (by the final `required_tier`, and by the tier expected at dispatch; never pooled across tiers) it
+  shows each metric with its denominator and n: CONFIRMED rate of the first *reviewed* round, rework (reviewed rounds - 1; a round line carries `reviewed: true` only when a complete findings document was evaluated, so a failed launch counts as neither, and lines from before the field are unknown and excluded),
+  ladder-raise rate, abandonment (no merge within `--abandon-days`), escape rate over mature merged changes only
+  (merged longer ago than `--lag-days` with escape detection active; the excluded counts are shown; the merge time is the local `created_at` of the `link` line, which the chain does not authenticate, so a skewed clock shifts maturity) and cost per
+  merge (changes with an unknown cost are left out, never counted as 0; above 20% unknown the value is marked
+  `cost-unreliable`). Rates are Beta-Binomial posterior means with a 90% credible interval, the prior centred on the
+  parent cell without the cell's own data (drop area, then task class; the root is the flat Beta(1, 1)) with at most 5
+  pseudo-counts; a metric with fewer than 20
+  eligible changes is `insufficient`. Self- and vs-attested and exploration counts are split out. It proposes nothing.
   Store: `.verifystack/telemetry/routing.jsonl`, local or committed like the verdicts. Known limit, as for
   decisions: deleting lines from the tail leaves a valid chain, so `check` cannot see it (git is the backstop).
 

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "verifystack/routing-telemetry@1",
   "title": "verifystack routing telemetry line",
-  "description": "One line of .verifystack/telemetry/routing.jsonl (design v0.7 §4). Ids and counts only: never code, prompts or finding text. The fields each kind needs are checked by the core (the schema subset has no oneOf): assign needs change_id, role, task_class, area, brief_sha256, base_sha, assigned, harness, exploration; round needs change_id (or null), round, patch_id, verdict_sha256, verdict, author, attested_by, confirmed, plausible, cost; merge needs change_id (or null), patch_id, merged_sha, escape_detection; escape needs change_id, source, ref.",
+  "description": "One line of .verifystack/telemetry/routing.jsonl (design v0.7 §4). Ids and counts only: never code, prompts or finding text. The fields each kind needs are checked by the core (the schema subset has no oneOf): assign needs change_id, role, task_class, area, brief_sha256, base_sha, assigned, harness, exploration; round needs change_id (or null), round, patch_id, verdict_sha256, verdict, author, attested_by, confirmed, plausible, cost, and may carry reviewed; merge needs change_id (or null), patch_id, merged_sha, escape_detection; escape needs change_id, source, ref.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema", "kind", "created_at", "prev_sha256"],
@@ -32,6 +32,7 @@
     "patch_id": {"type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64}|empty)$"},
     "verdict_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
     "verdict": {"enum": ["PASS", "FAIL", "INCONCLUSIVE"]},
+    "reviewed": {"type": "boolean", "description": "Round lines only. True when a complete findings document was evaluated (a PASS or FAIL from real findings); false for a failed launch, an unparseable document or any other INCONCLUSIVE round. Absent on lines written before the field existed: those are unknown for the metrics that depend on it."},
     "author": {
       "type": "object",
       "additionalProperties": false,
