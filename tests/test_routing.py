@@ -321,6 +321,29 @@ class StoreExclusionTests(RoutingCase):
         self.assertIn(".verifystack/telemetry/routing.jsonl/inner", self.dirty())
         self.git("rm", "-q", "--cached", str(STORE))
 
+    def test_a_regular_file_over_a_committed_or_staged_symlink_or_executable_entry_is_dirty(self) -> None:
+        if os.name == "nt":
+            self.skipTest("symlinks")
+        store = self.repo / STORE
+        store.parent.mkdir(parents=True, exist_ok=True)
+        store.symlink_to("../../src/other.py")
+        self.git("add", "-f", str(STORE))
+        self.assertIn(".verifystack/telemetry/routing.jsonl", self.dirty())  # staged symlink
+        store.unlink()
+        store.write_bytes(b"{}\n")  # a regular file now, but the index entry is still the symlink
+        self.assertIn(".verifystack/telemetry/routing.jsonl", self.dirty())
+        self.git("commit", "-q", "-m", "symlink store")  # HEAD holds the symlink; the working tree a regular file
+        self.git("reset", "-q")  # the index matches HEAD, so only the HEAD entry is left to see
+        self.assertIn(".verifystack/telemetry/routing.jsonl", self.dirty())
+        self.git("rm", "-q", "--cached", str(STORE))
+        self.git("commit", "-q", "-m", "drop it")
+        self.assertEqual(self.dirty(), [])  # absent in HEAD and the index: exempt again
+        self.git("add", "-f", str(STORE))
+        self.git("update-index", "--chmod=+x", str(STORE))
+        self.assertIn(".verifystack/telemetry/routing.jsonl", self.dirty())  # an executable index entry
+        self.git("update-index", "--chmod=-x", str(STORE))
+        self.assertEqual(self.dirty(), [])  # a plain 100644 blob in the index is exempt
+
     def test_the_regular_store_is_not_counted_in_the_diff_stats(self) -> None:
         self.write(".verifystack/telemetry/routing.jsonl", b"{}\n")
         self.commit("store")

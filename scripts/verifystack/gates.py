@@ -176,17 +176,37 @@ def collect_working_diff(repo_root: Path, base_ref: Optional[str] = None) -> str
     return "\n".join(parts).strip()
 
 
+def _store_entry_plain(repo_root: Path, *args: str, index: bool) -> bool:
+    """The store's HEAD or index entry is absent or a plain ``100644`` blob (the rule of ``patchid.telemetry_excludes``)."""
+    if not index:
+        if _git(repo_root, "rev-parse", "--verify", "--quiet", "HEAD").returncode != 0:
+            return True  # an unborn branch has no HEAD entry
+    proc = _git(repo_root, *args)
+    if proc.returncode != 0:
+        return False
+    out = proc.stdout.decode("utf-8", "replace").strip()
+    return not out or out.startswith("100644 ")
+
+
 def _telemetry_store_exempt(repo_root: Path, path: str) -> bool:
-    """The exact store path, and not a symlink or directory (a missing file is excluded from the patch as well)."""
+    """The exact store path, a regular file in the working tree and a plain blob (or absent) in HEAD and the index.
+
+    A missing working-tree file is excluded from the patch as well. A symlink or executable entry committed or
+    staged at that path is part of the patch, so a regular file replacing it is not exempt.
+    """
     if path != TELEMETRY_STORE:
         return False
     try:
         mode = (Path(repo_root) / path).lstat().st_mode
     except FileNotFoundError:
-        return True
+        mode = None
     except OSError:
         return False
-    return stat.S_ISREG(mode)
+    if mode is not None and not stat.S_ISREG(mode):
+        return False
+    return _store_entry_plain(repo_root, "ls-tree", "HEAD", "--", path, index=False) and _store_entry_plain(
+        repo_root, "ls-files", "--stage", "--", path, index=True
+    )
 
 
 def tree_dirty_paths(repo_root: Path, staged_scope: bool) -> List[str]:
