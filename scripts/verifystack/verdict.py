@@ -358,6 +358,7 @@ def diff_stats(repo_root: Path, binding: patchid.Binding) -> DiffStats:
         "--",
         ".",
         patchid.VERDICT_EXCLUDE,
+        *patchid.telemetry_excludes(repo_root, binding),
     )
     if proc.returncode != 0:
         raise ConfigError("git diff --numstat failed: " + proc.stderr.decode("utf-8", "replace").strip())
@@ -855,6 +856,7 @@ def record(
     staged: bool = False,
     base: Optional[str] = None,
     verifier_effort: Optional[str] = None,
+    cost: Optional[Dict[str, Any]] = None,
 ) -> int:
     """`vs verdict record`: validate the findings, compute and write the verdict (attested_by self)."""
     try:
@@ -879,7 +881,19 @@ def record(
         return _config_exit(exc, "verdict record")
     _print_outcome(f"patch-id {binding.patch_id}", outcome)
     print(f"  written: {out.relative_to(root).as_posix()}")
+    record_telemetry(root, doc, cost)
     return {"PASS": EXIT_PASS, "FAIL": EXIT_FAIL}.get(outcome.verdict, EXIT_INCONCLUSIVE)
+
+
+def record_telemetry(root: Path, doc: Dict[str, Any], cost: Optional[Dict[str, Any]]) -> None:
+    """Append the routing-telemetry round line; a failure only warns (the verdict is already written)."""
+    try:
+        from . import routing
+
+        for warning in routing.record_round(root, doc, cost):
+            sys.stderr.write(f"vs: warning: {warning}\n")
+    except Exception as exc:  # noqa: BLE001 - telemetry never changes or blocks a verdict
+        sys.stderr.write(f"vs: warning: routing telemetry not written ({exc}); `vs routing check` reports the gap\n")
 
 
 # --------------------------------------------------------------------------- check

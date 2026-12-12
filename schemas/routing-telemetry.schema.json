@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "verifystack/routing-telemetry@1",
+  "title": "verifystack routing telemetry line",
+  "description": "One line of .verifystack/telemetry/routing.jsonl (design v0.7 §4). Ids and counts only: never code, prompts or finding text. The fields each kind needs are checked by the core (the schema subset has no oneOf): assign needs change_id, role, task_class, area, brief_sha256, base_sha, assigned, harness, exploration; round needs change_id (or null), round, patch_id, verdict_sha256, verdict, author, attested_by, confirmed, plausible, cost; merge needs change_id (or null), patch_id, merged_sha, escape_detection; escape needs change_id, source, ref.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "kind", "created_at", "prev_sha256"],
+  "properties": {
+    "schema": {"const": "verifystack/routing-telemetry@1"},
+    "kind": {"enum": ["assign", "round", "merge", "escape"]},
+    "created_at": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"},
+    "prev_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "change_id": {"type": ["string", "null"], "pattern": "^[0-9a-f]{16}$"},
+    "role": {"enum": ["execution", "reasoning", "researcher"]},
+    "task_class": {"enum": ["bugfix", "feature", "refactor", "test", "docs", "infra", "unknown"]},
+    "area": {"type": "array", "maxItems": 20, "items": {"type": "string", "minLength": 1, "maxLength": 200}},
+    "brief_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "base_sha": {"type": ["string", "null"], "pattern": "^[0-9a-f]{40,64}$"},
+    "harness": {"type": "string", "minLength": 1, "maxLength": 64},
+    "assigned": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["model", "effort"],
+      "properties": {
+        "model": {"type": "string", "minLength": 1},
+        "effort": {"type": ["string", "null"]}
+      }
+    },
+    "exploration": {"type": "boolean"},
+    "round": {"type": "integer", "minimum": 1},
+    "patch_id": {"type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64}|empty)$"},
+    "verdict_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "verdict": {"enum": ["PASS", "FAIL", "INCONCLUSIVE"]},
+    "author": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["model", "effort"],
+      "properties": {
+        "model": {"type": ["string", "null"]},
+        "effort": {"type": ["string", "null"]}
+      }
+    },
+    "attested_by": {"enum": ["vs", "self"]},
+    "confirmed": {"type": "integer", "minimum": 0},
+    "plausible": {"type": "integer", "minimum": 0},
+    "cost": {
+      "description": "Unknown is written as unknown: never zero, never interpolated.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source", "usd"],
+      "properties": {
+        "source": {"enum": ["reported", "estimated", "unknown"]},
+        "usd": {"type": ["number", "null"], "minimum": 0},
+        "tokens_in": {"type": ["integer", "null"], "minimum": 0},
+        "tokens_out": {"type": ["integer", "null"], "minimum": 0}
+      }
+    },
+    "merged_sha": {"type": "string", "pattern": "^[0-9a-f]{40,64}$"},
+    "escape_detection": {"enum": ["active", "inactive"]},
+    "source": {"enum": ["promote-feedback", "revert", "audit"]},
+    "ref": {"type": "string", "minLength": 1, "maxLength": 200}
+  }
+}

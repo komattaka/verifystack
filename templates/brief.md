@@ -10,6 +10,10 @@ Copy, fill every field, keep it short. Give file pointers, never file contents.
 - **Tier**: `light` | `standard` | `high`, plus a one-line reason (for example
   `light: read-only survey`).
 - **Pointers**: the files, symbols and commands to start from.
+- **Optional, routing telemetry**: save the brief to a file and run
+  `vs routing assign --brief FILE --role execution|reasoning|researcher [--task-class bugfix|feature|refactor|test|docs|infra]`.
+  It prints the model and effort to dispatch with and a `change_id`; the `Scope` paths become the change's area.
+  Never blocking: skip it and nothing else changes (the round is then recorded without a change id).
 
 This is not the verifier brief: the verifier gets `vs review --prepare` (see
 [verifier-brief.md](verifier-brief.md)), which carries no author summary and no diff text.

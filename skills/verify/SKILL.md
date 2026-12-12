@@ -44,6 +44,18 @@ audience: [execution, verifier]
    self-attested review (in-session subagent) is never called independent
    ([R6](../../principles/independent-verifier.md)).
 
+## Routing telemetry (optional, never blocking)
+- At dispatch, `vs routing assign --brief FILE --role ROLE` prints the model and effort to use and records
+  the assignment under a `change_id` (the same brief on the same base gives the same id).
+- `vs verdict record` and `vs review --runner` then append one telemetry round line per verdict (ids,
+  counts and cost; add `--cost-usd N --cost-source reported|estimated` when you know the cost, otherwise it
+  is recorded as unknown, never 0). A telemetry write that fails only warns and never changes the verdict.
+- After the merge, `vs routing link` records which PASS reached the base branch; `vs routing escape
+  --change-id ID --source promote-feedback|revert|audit --ref REF` records a defect that escaped.
+  `vs routing check` verifies the chain and each stored verdict (exit 0 ok, 1 problems, 2 broken).
+  Store: `.verifystack/telemetry/routing.jsonl`, local or committed like the verdicts. Known limit, as for
+  decisions: deleting lines from the tail leaves a valid chain, so `check` cannot see it (git is the backstop).
+
 ## Limits of the strength check
 - An attested run is judged by the model and effort vs passed to the tool, so the runner argv must hand
   `{model}` and `{effort}` to the tool's own model/effort flags. The `grok-build` adapter cannot (no

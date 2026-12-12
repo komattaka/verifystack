@@ -1,0 +1,617 @@
+"""`vs routing`: measured-routing telemetry (design v0.7 §3, §4, §9; rollout step 1).
+
+Store: ``.verifystack/telemetry/routing.jsonl`` (``schemas/routing-telemetry.schema.json``), append-only, one
+canonical JSON line per event, hash-chained exactly like ``decisions.jsonl`` (each line carries the sha256
+of the previous line; the chain code and lock are ``decisions.py``'s). Kinds:
+
+* ``assign``: ``vs routing assign`` at dispatch (change id, role, task class, area, assigned model/effort);
+* ``round``: ``vs verdict record`` and ``vs review --runner`` (one line per recorded verdict);
+* ``merge``: ``vs routing link`` (a PASS whose content reached the base branch);
+* ``escape``: ``vs routing escape`` (promote-feedback, a revert, an audit).
+
+Ids and counts only: never code, prompts or finding text. Unknown is written as unknown (a missing cost is
+``{source: unknown, usd: null}``, never zero).
+
+Known limit, as for ``decisions.jsonl``: the last line is covered only by itself, so deleting lines from the tail
+(or the whole file) leaves a valid chain and ``vs routing check`` cannot see it; git history is the backstop with
+committed storage. The store follows ``verdict.storage`` (committed, or
+git-ignored for local). Like the decision store it shows tampering but does not prevent it. Writing it is
+best effort: a failure becomes a warning and never changes a verdict; ``vs routing check`` finds the gap.
+
+There is no ``report`` and no ``propose`` here (later slices), and no routing overrides yet, so ``assigned``
+is the profile's own mapping for the role's tier and ``exploration`` is always false.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from . import decisions, findings, jsonschema_lite, patchid, profiles, verdict
+from .decisions import GENESIS, StoreError, canonical
+
+SCHEMA_ID = "verifystack/routing-telemetry@1"
+SCHEMA_FILE = "routing-telemetry.schema.json"
+STORE_RELPATH = Path(".verifystack") / "telemetry" / "routing.jsonl"
+ACTIVE_RELPATH = Path(".verifystack") / "run" / "routing-active.json"
+ROLES = ("execution", "reasoning", "researcher")
+TASK_CLASSES = ("bugfix", "feature", "refactor", "test", "docs", "infra")
+ESCAPE_SOURCES = ("promote-feedback", "revert", "audit")
+COST_SOURCES = ("reported", "estimated")
+CHANGE_ID_LEN = 16
+LINK_SCAN_LIMIT = 200  # first-parent commits scanned for a squash merge
+
+EXIT_OK = 0
+EXIT_PROBLEMS = 1
+EXIT_BROKEN = 2
+EXIT_CONFIG = patchid.EXIT_CONFIG
+
+_KIND_FIELDS = {
+    "assign": ("change_id", "role", "task_class", "area", "brief_sha256", "base_sha", "assigned", "harness", "exploration"),
+    "round": ("change_id", "round", "patch_id", "verdict_sha256", "verdict", "author", "attested_by", "confirmed",
+              "plausible", "cost"),
+    "merge": ("change_id", "patch_id", "merged_sha", "escape_detection"),
+    "escape": ("change_id", "source", "ref"),
+}
+_NULLABLE_CHANGE = ("round", "merge")
+
+
+class RoutingError(Exception):
+    """Bad input or configuration: nothing was written (exit 3)."""
+
+
+# --------------------------------------------------------------------------- the store (chained like decisions)
+
+
+def load_schema() -> Dict[str, Any]:
+    try:
+        return findings.load_schema(SCHEMA_FILE)
+    except jsonschema_lite.SchemaError as exc:
+        raise RoutingError(str(exc)) from exc
+
+
+def semantic_errors(record: Dict[str, Any]) -> List[str]:
+    """Rules the schema subset cannot express (the record is already schema-valid)."""
+    kind = record["kind"]
+    errors = [f"{kind} line lacks {key}" for key in _KIND_FIELDS[kind] if key not in record]
+    stray = [k for k in record if k not in _KIND_FIELDS[kind] and k not in ("schema", "kind", "created_at", "prev_sha256")]
+    errors += [f"{kind} line must not carry {key}" for key in stray]
+    if "change_id" in record and record["change_id"] is None and kind not in _NULLABLE_CHANGE:
+        errors.append(f"{kind} line needs a change_id")
+    cost = record.get("cost")
+    if isinstance(cost, dict) and (cost["source"] == "unknown") != (cost["usd"] is None):
+        errors.append("cost: usd is null exactly when source is unknown (an unknown cost is never zero)")
+    area = record.get("area")
+    if isinstance(area, list) and (not area or len(set(area)) != len(area)):
+        errors.append("area must be non-empty without duplicates (use ['unknown'])")
+    return errors
+
+
+def validate_record(record: Any, schema: Dict[str, Any]) -> List[str]:
+    errors = jsonschema_lite.validate(record, schema)
+    if not errors:
+        errors = semantic_errors(record)
+    return errors
+
+
+class Store:
+    def __init__(self) -> None:
+        self.exists = False
+        self.records: List[Dict[str, Any]] = []
+        self.head = GENESIS
+
+
+def parse_store(raw: bytes, schema: Dict[str, Any]) -> Store:
+    """Parse and verify the whole file. Raises ``StoreError`` at the first inconsistent line."""
+    store = Store()
+    store.exists = True
+    if not raw:
+        return store
+    if not raw.endswith(b"\n"):
+        raise StoreError(raw.count(b"\n") + 1, "the file does not end with a newline (a line was edited or truncated by hand)")
+    prev = GENESIS
+    for number, line in enumerate(raw.split(b"\n")[:-1], start=1):
+        if line.endswith(b"\r"):
+            line = line[:-1]
+        if not line.strip():
+            raise StoreError(number, "empty line")
+        try:
+            obj = json.loads(line.decode("utf-8"), parse_constant=decisions._reject_constant)
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise StoreError(number, f"not valid JSON: {exc}") from exc
+        if not isinstance(obj, dict):
+            raise StoreError(number, "a line must be a JSON object")
+        if canonical(obj).encode("utf-8") != line:
+            raise StoreError(number, "not in canonical form (the line was edited or reformatted by hand)")
+        problems = validate_record(obj, schema)
+        if problems:
+            raise StoreError(number, "invalid line: " + "; ".join(problems[:3]))
+        if obj["prev_sha256"] != prev:
+            raise StoreError(
+                number,
+                "prev_sha256 is not the genesis value (the first line was edited, or earlier lines were deleted)"
+                if number == 1
+                else f"prev_sha256 does not match line {number - 1} (it was edited, or a line was deleted or reordered)",
+            )
+        store.records.append(obj)
+        prev = hashlib.sha256(line).hexdigest()
+    store.head = prev
+    return store
+
+
+def store_path(root: Path) -> Path:
+    return Path(root) / STORE_RELPATH
+
+
+def load_store(root: Path) -> Store:
+    """The verified store; a missing file is an empty store (``exists`` False)."""
+    try:
+        raw = store_path(root).read_bytes()
+    except FileNotFoundError:
+        return Store()
+    except OSError as exc:
+        raise RoutingError(f"cannot read {STORE_RELPATH.as_posix()}: {exc.strerror or exc}") from exc
+    return parse_store(raw, load_schema())
+
+
+def existing_line(records: List[Dict[str, Any]], rec: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The line a new assign, merge or escape would repeat (rounds are never deduplicated), or None.
+
+    An assign for a known change id under a different role is a contradiction, not a repeat: it raises.
+    """
+    kind = rec["kind"]
+    for r in records:
+        if r["kind"] != kind:
+            continue
+        if kind == "assign" and r["change_id"] == rec["change_id"]:
+            if r["role"] != rec["role"]:
+                raise RoutingError(
+                    f"change {rec['change_id']} is already assigned as role {r['role']}; "
+                    f"--role {rec['role']} would be silently ignored (use another brief, or the recorded role)"
+                )
+            return r
+        if kind == "merge" and r["patch_id"] == rec["patch_id"]:
+            return r
+        if kind == "escape" and (r["change_id"], r["source"], r["ref"]) == (rec["change_id"], rec["source"], rec["ref"]):
+            return r
+    return None
+
+
+def append_record(root: Path, record: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
+    """Verify the store, chain ``record`` onto it, validate, append one line.
+
+    Returns ``(line, created)``. The repeat check runs here under the lock, so two concurrent callers cannot both
+    append the same assign, merge or escape; a repeat returns the existing line with ``created`` False.
+    """
+    schema = load_schema()
+    with decisions._decision_lock(root):
+        store = load_store(root)  # a broken store is never appended to
+        repeat = existing_line(store.records, record)
+        if repeat is not None:
+            return repeat, False
+        final = dict(record, prev_sha256=store.head)
+        problems = validate_record(final, schema)
+        if problems:
+            raise RoutingError("invalid line: " + "; ".join(problems[:5]))
+        path = store_path(root)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        data = (canonical(final) + "\n").encode("utf-8")
+        fd = os.open(str(path), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+        try:
+            with os.fdopen(fd, "ab") as fh:
+                fh.write(data)
+        except OSError as exc:
+            raise RoutingError(f"cannot write {STORE_RELPATH.as_posix()}: {exc.strerror or exc}") from exc
+        return final, True
+
+
+def _base(kind: str, **fields: Any) -> Dict[str, Any]:
+    return dict({"schema": SCHEMA_ID, "kind": kind, "created_at": decisions.fmt_ts(decisions.utc_now())}, **fields)
+
+
+# --------------------------------------------------------------------------- assign
+
+
+def normalise_brief(text: str) -> str:
+    """The brief as the change id sees it: LF line ends, no trailing blanks, no leading or trailing blank lines."""
+    return "\n".join(line.rstrip() for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n")).strip()
+
+
+def change_id_for(brief: str, base_sha: Optional[str]) -> str:
+    return hashlib.sha256((normalise_brief(brief) + "\n" + (base_sha or "")).encode("utf-8")).hexdigest()[:CHANGE_ID_LEN]
+
+
+_SCOPE_LINE = re.compile(r"^\W*scope\W*:\s*(.+)$", re.IGNORECASE | re.MULTILINE)
+_CLASS_LINE = re.compile(r"^\W*task[_ ]class\W*:\s*([A-Za-z]+)", re.IGNORECASE | re.MULTILINE)
+
+
+def brief_area(brief: str) -> List[str]:
+    """Top-level paths of the declared scope lease (the brief's ``Scope`` field), else ``['unknown']``."""
+    match = _SCOPE_LINE.search(brief)
+    if not match:
+        return ["unknown"]
+    text = match.group(1)
+    tokens = re.findall(r"`([^`]+)`", text) or re.findall(r"[^\s,;]+/[^\s,;]*", text)
+    tops = set()
+    for token in tokens:
+        path = findings.normalize_path(token.strip())
+        if path and re.match(r"^[A-Za-z0-9_.\-][A-Za-z0-9_.\-*]*", path):
+            tops.add(path.split("/")[0])
+    return sorted(tops)[:20] or ["unknown"]
+
+
+def brief_task_class(brief: str, flag: Optional[str]) -> str:
+    if flag is not None:
+        if flag not in TASK_CLASSES and flag != "unknown":
+            raise RoutingError(f"--task-class must be one of {list(TASK_CLASSES)} or unknown")
+        return flag
+    match = _CLASS_LINE.search(brief)
+    found = match.group(1).lower() if match else "unknown"
+    return found if found in TASK_CLASSES else "unknown"
+
+
+def _read_brief(cwd: Path, path: str) -> str:
+    target = Path(path)
+    if not target.is_absolute():
+        target = Path(cwd) / target
+    try:
+        return target.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise RoutingError(f"cannot read the brief {path}: {getattr(exc, 'strerror', None) or exc}") from exc
+
+
+def _active_path(root: Path) -> Path:
+    return Path(root) / ACTIVE_RELPATH
+
+
+def read_active(root: Path) -> Dict[str, str]:
+    try:
+        data = json.loads(_active_path(root).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
+
+
+def set_active(root: Path, branch: Optional[str], change_id: str) -> None:
+    active = read_active(root)
+    active[branch or ""] = change_id
+    path = _active_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(active, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(str(tmp), str(path))
+
+
+def _assignment_view(rec: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "change_id": rec["change_id"],
+        "model": rec["assigned"]["model"],
+        "effort": rec["assigned"]["effort"],
+        "exploration": rec["exploration"],
+        "role": rec["role"],
+        "task_class": rec["task_class"],
+        "area": rec["area"],
+    }
+
+
+def cmd_assign(root: Path, cwd: Path, args: Any) -> int:
+    brief = _read_brief(cwd, args.brief)
+    profile = profiles.load(root)
+    if profile is None:
+        raise RoutingError("no installed profile (.verifystack/profile.yaml): the assignment is the profile's mapping")
+    tier = profile.data["roles"][args.role]["tier"]
+    spec = profile.tiers[tier]
+    binding = patchid.resolve_binding(Path(cwd), base=args.base)
+    change_id = change_id_for(brief, binding.base_sha)
+    # a repeat of a known change id returns the recorded line (and refuses a different role); the check runs
+    # under the store lock inside append_record
+    existing, _ = append_record(
+        root,
+        _base(
+            "assign",
+            change_id=change_id,
+            role=args.role,
+            task_class=brief_task_class(brief, args.task_class),
+            area=brief_area(brief),
+            brief_sha256=hashlib.sha256(normalise_brief(brief).encode("utf-8")).hexdigest(),
+            base_sha=binding.base_sha,
+            assigned={"model": spec["model"], "effort": spec.get("effort")},
+            harness=profile.harness,
+            exploration=False,
+        ),
+    )
+    set_active(root, verdict.current_branch(root), change_id)
+    view = _assignment_view(existing)
+    if args.json:
+        print(json.dumps(view, indent=2, sort_keys=True))
+    else:
+        print(f"change_id: {view['change_id']}")
+        print(f"model: {view['model']}")
+        print(f"effort: {view['effort'] if view['effort'] is not None else '(none)'}")
+        print(f"exploration: {str(view['exploration']).lower()}")
+    return EXIT_OK
+
+
+# --------------------------------------------------------------------------- round (called by verdict record / review --runner)
+
+
+def storage_ignored(root: Path) -> bool:
+    """True when ``.verifystack/.gitignore`` keeps the local telemetry out of git (or storage is committed)."""
+    try:
+        if verdict.load_config(root).storage == "committed":
+            return True
+        text = (Path(root) / ".verifystack" / ".gitignore").read_text(encoding="utf-8")
+    except (OSError, verdict.ConfigError):
+        return False
+    return any(line.strip().rstrip("/") == "telemetry" for line in text.splitlines())
+
+
+def record_round(root: Path, doc: Dict[str, Any], cost: Optional[Dict[str, Any]] = None) -> List[str]:
+    """Append the ``round`` line for a verdict just written. Returns warnings; never raises, never changes the verdict."""
+    warnings: List[str] = []
+    try:
+        raw = verdict.verdict_path(root, doc["patch_id"]).read_bytes()
+        store = load_store(root)
+        known = {r["change_id"] for r in store.records if r["kind"] == "assign"}
+        change_id = read_active(root).get(doc.get("branch") or "")
+        finals = [f.get("final") for f in doc.get("findings", [])]
+        author = doc.get("author") or {}
+        append_record(
+            root,
+            _base(
+                "round",
+                change_id=change_id if change_id in known else None,
+                round=doc["round"],
+                patch_id=doc["patch_id"],
+                verdict_sha256=hashlib.sha256(raw).hexdigest(),
+                verdict=doc["verdict"],
+                author={"model": author.get("model"), "effort": author.get("effort")},
+                attested_by=doc["verifier"]["attested_by"],
+                confirmed=finals.count("CONFIRMED"),
+                plausible=finals.count("PLAUSIBLE"),
+                cost=cost or {"source": "unknown", "usd": None},
+            ),
+        )
+        if not store.exists and not storage_ignored(root):
+            warnings.append(
+                "telemetry/ is not in .verifystack/.gitignore: add the line (or re-run the installer), or the next "
+                "`vs gate --full` sees a dirty tree"
+            )
+    except Exception as exc:  # noqa: BLE001 - telemetry must never turn a verdict into anything else
+        warnings.append(f"routing telemetry not written ({exc}); `vs routing check` reports the gap")
+    return warnings
+
+
+def cost_from_args(usd: Optional[float], source: Optional[str]) -> Optional[Dict[str, Any]]:
+    """The ``cost`` object for ``--cost-usd`` / ``--cost-source`` (None when absent: recorded as unknown)."""
+    if usd is None and source is None:
+        return None
+    if usd is None or source is None:
+        raise RoutingError("--cost-usd and --cost-source go together")
+    if source not in COST_SOURCES:
+        raise RoutingError(f"--cost-source must be one of {list(COST_SOURCES)}")
+    if not (usd >= 0) or usd == float("inf"):
+        raise RoutingError("--cost-usd must be a finite number of at least 0")
+    return {"source": source, "usd": usd}
+
+
+# --------------------------------------------------------------------------- link
+
+
+def _git(root: Path, *args: str) -> Tuple[int, str]:
+    rc, out, _ = patchid._git_real(root, *args)
+    return rc, out.strip()
+
+
+def escape_detection_active(root: Path) -> bool:
+    """A post-merge hook or a CI file that runs ``vs routing link`` is configured."""
+    rc, hooks_dir = _git(root, "rev-parse", "--git-path", "hooks")
+    if rc == 0 and hooks_dir:
+        try:
+            text = (Path(root) / hooks_dir / "post-merge").read_text(encoding="utf-8", errors="replace")
+            if "routing" in text and "vs" in text:
+                return True
+        except OSError:
+            pass
+    candidates = list((Path(root) / ".github" / "workflows").glob("*.y*ml")) + [
+        Path(root) / n for n in (".gitlab-ci.yml", "azure-pipelines.yml", "Jenkinsfile")
+    ]
+    for path in candidates:
+        try:
+            if "routing link" in path.read_text(encoding="utf-8", errors="replace"):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def find_merge(root: Path, doc: Dict[str, Any], base_ref: str) -> Optional[str]:
+    """The commit on ``base_ref`` that carries this verdict's content, or None.
+
+    Merge or fast-forward: the verdict's head is an ancestor of the base branch (the merge commit, or the head
+    itself). Squash or rebase: a first-parent commit whose own diff has the verdict's patch-id (scan limited to
+    ``LINK_SCAN_LIMIT`` commits since the verdict's base).
+    """
+    head, base_sha = doc.get("head"), (doc.get("base") or {}).get("sha")
+    if not head:
+        return None
+    if _git(root, "merge-base", "--is-ancestor", head, base_ref)[0] == 0:
+        rc, fp = _git(root, "rev-list", "--first-parent", base_ref)
+        first_parent = fp.split() if rc == 0 else []
+        if head in first_parent:
+            return head
+        rc, path = _git(root, "rev-list", "--first-parent", "--ancestry-path", "--reverse", f"{head}..{base_ref}")
+        return path.split()[0] if rc == 0 and path else None
+    if not base_sha:
+        return None
+    rc, listing = _git(root, "rev-list", "--first-parent", f"--max-count={LINK_SCAN_LIMIT}", f"{base_sha}..{base_ref}")
+    for commit in listing.split() if rc == 0 else []:
+        rc, parent = _git(root, "rev-parse", f"{commit}^")
+        if rc != 0:
+            continue
+        try:
+            binding, _ = patchid.compute(root, base=parent, head=commit)
+        except patchid.PatchIdError:
+            continue
+        if binding.patch_id != patchid.EMPTY and binding.patch_id == doc.get("patch_id"):
+            return commit
+    return None
+
+
+def _latest_rounds(records: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    out: Dict[str, Dict[str, Any]] = {}
+    for rec in records:
+        if rec["kind"] == "round":
+            out[rec["patch_id"]] = rec  # a re-recorded patch-id supersedes its earlier line
+    return out
+
+
+def _stored_verdict(root: Path, patch_id: str) -> Tuple[Optional[bytes], Optional[Dict[str, Any]]]:
+    path = verdict.verdict_path(root, patch_id)
+    try:
+        raw = path.read_bytes()
+        doc = json.loads(raw.decode("utf-8-sig"))
+    except (OSError, ValueError):
+        return None, None
+    return raw, doc if isinstance(doc, dict) else None
+
+
+def cmd_link(root: Path, cwd: Path, args: Any) -> int:
+    store = load_store(root)
+    merged = {r["patch_id"] for r in store.records if r["kind"] == "merge"}
+    base_ref, _ = patchid.resolve_base_ref(Path(cwd), base=args.base)
+    active = escape_detection_active(root)
+    linked, pending = 0, 0
+    for patch_id, rec in _latest_rounds(store.records).items():
+        if rec["verdict"] != "PASS" or patch_id in merged or patch_id == patchid.EMPTY:
+            continue  # an empty patch has no content to find on the base branch
+        raw, doc = _stored_verdict(root, patch_id)
+        if raw is None or doc is None or hashlib.sha256(raw).hexdigest() != rec["verdict_sha256"]:
+            print(f"routing link: skipped {patch_id[:12]}: its stored verdict is missing or differs from the telemetry line")
+            pending += 1
+            continue
+        merged_sha = find_merge(root, doc, base_ref) if doc.get("scope") == "range" else None
+        if merged_sha is None:
+            pending += 1
+            continue
+        _, created = append_record(
+            root,
+            _base(
+                "merge",
+                change_id=rec["change_id"],
+                patch_id=patch_id,
+                merged_sha=merged_sha,
+                escape_detection="active" if active else "inactive",
+            ),
+        )
+        if not created:  # another `vs routing link` got there first
+            continue
+        linked += 1
+        print(f"routing link: {patch_id[:12]} merged as {merged_sha[:12]} (escape detection {'active' if active else 'inactive'})")
+    print(f"routing link: {linked} linked, {pending} PASS not on {base_ref} yet")
+    return EXIT_OK
+
+
+# --------------------------------------------------------------------------- escape
+
+
+def cmd_escape(root: Path, args: Any) -> int:
+    if not re.fullmatch(r"[0-9a-f]{16}", args.change_id):
+        raise RoutingError("--change-id must be a 16-hex change id printed by `vs routing assign`")
+    if args.source not in ESCAPE_SOURCES:
+        raise RoutingError(f"--source must be one of {list(ESCAPE_SOURCES)}")
+    ref = args.ref.strip()
+    if not ref or len(ref) > 200 or any(ch in ref for ch in "\r\n"):
+        raise RoutingError("--ref must be one short line (a PR number, a commit sha, an audit id)")
+    store = load_store(root)
+    if not any(r["kind"] == "assign" and r["change_id"] == args.change_id for r in store.records):
+        raise RoutingError(f"no assign line for change id {args.change_id}")
+    _, created = append_record(root, _base("escape", change_id=args.change_id, source=args.source, ref=ref))
+    if not created:
+        print(f"routing escape: already recorded for {args.change_id} ({args.source} {ref})")
+        return EXIT_OK
+    print(f"routing escape: recorded {args.source} {ref} for {args.change_id}")
+    return EXIT_OK
+
+
+# --------------------------------------------------------------------------- check
+
+
+def cmd_check(root: Path) -> int:
+    try:
+        store = load_store(root)
+    except StoreError as exc:
+        print(f"routing check: INCONCLUSIVE -- {STORE_RELPATH.as_posix()} {exc} (the chain is broken or the file is invalid)")
+        return EXIT_BROKEN
+    if not store.exists:
+        print(f"routing check: no {STORE_RELPATH.as_posix()} (no telemetry yet)")
+        return EXIT_OK
+    problems: List[str] = []
+    changes = {r["change_id"] for r in store.records if r["kind"] == "assign"}
+    for number, rec in enumerate(store.records, start=1):
+        if rec["kind"] != "assign" and rec["change_id"] is not None and rec["change_id"] not in changes:
+            problems.append(f"line {number}: {rec['kind']} refers to change id {rec['change_id']}, which has no assign line")
+    latest = _latest_rounds(store.records)
+    for patch_id, rec in latest.items():
+        raw, _ = _stored_verdict(root, patch_id)
+        if raw is None:
+            problems.append(f"round {patch_id[:12]}: the stored verdict .verifystack/verdicts/{patch_id}.json is missing")
+        elif hashlib.sha256(raw).hexdigest() != rec["verdict_sha256"]:
+            problems.append(f"round {patch_id[:12]}: verdict_sha256 does not match the stored verdict (it was edited or replaced)")
+    # a verdict recorded after telemetry began must have a round line: that is how a failed write shows up
+    since = store.records[0]["created_at"] if store.records else ""
+    vdir = Path(root) / verdict.VERDICTS_DIR
+    for path in sorted(vdir.glob("*.json")) if vdir.is_dir() else []:
+        if path.name.endswith(".runner.json"):
+            continue
+        _, doc = verdict._read_json(path)
+        if isinstance(doc, dict) and str(doc.get("created_at", "")) >= since and doc.get("patch_id") not in latest:
+            problems.append(
+                f"verdict {str(doc.get('patch_id'))[:12]} was recorded without a telemetry round line "
+                "(a telemetry write failed or was skipped)"
+            )
+    if not storage_ignored(root):
+        problems.append("telemetry/ is not in .verifystack/.gitignore although verdict.storage is local: add the line")
+    counts: Dict[str, int] = {}
+    for rec in store.records:
+        counts[rec["kind"]] = counts.get(rec["kind"], 0) + 1
+    summary = ", ".join(f"{n} {k}" for k, n in sorted(counts.items())) or "empty"
+    if problems:
+        print(f"routing check: {len(problems)} problem(s) ({summary}; chain intact)")
+        for p in problems:
+            print(f"  - {p}")
+        return EXIT_PROBLEMS
+    print(f"routing check: ok ({summary}; chain intact, head {store.head[:12]})")
+    return EXIT_OK
+
+
+# --------------------------------------------------------------------------- CLI
+
+
+def run(cwd: Path, args: Any) -> int:
+    """Dispatch ``vs routing <assign|link|escape|check>``."""
+    try:
+        root = patchid.repo_toplevel(cwd)
+        cmd = args.routing_command
+        try:
+            if cmd == "check":
+                return cmd_check(root)
+            if cmd == "assign":
+                return cmd_assign(root, cwd, args)
+            if cmd == "link":
+                return cmd_link(root, cwd, args)
+            return cmd_escape(root, args)
+        except StoreError as exc:
+            sys.stderr.write(f"vs routing {cmd}: INCONCLUSIVE: {STORE_RELPATH.as_posix()} {exc}\n")
+            return EXIT_BROKEN
+    except (RoutingError, patchid.PatchIdError, profiles.ProfileError) as exc:
+        sys.stderr.write(f"vs routing: config error: {getattr(exc, 'message', exc)}\n")
+        hint = getattr(exc, "hint", "")
+        if hint:
+            sys.stderr.write(f"vs routing: hint: {hint}\n")
+        return EXIT_CONFIG

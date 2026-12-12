@@ -47,6 +47,12 @@ def _add_author(parser: argparse.ArgumentParser, required: bool) -> None:
                         help="effort the author ran at (low, medium, high, xhigh, max); needed at the high tier (R4)")
 
 
+def _add_cost(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--cost-usd", type=float, default=None, help="this round's cost in USD (routing telemetry); absent = unknown")
+    parser.add_argument("--cost-source", default=None, choices=("reported", "estimated"),
+                        help="where --cost-usd comes from (the harness reported it, or you estimated it)")
+
+
 def _author(args: argparse.Namespace) -> dict:
     author = {
         "tool": args.author_tool,
@@ -59,6 +65,16 @@ def _author(args: argparse.Namespace) -> dict:
             _build_parser().error("--author-effort must not be empty")
         author["effort"] = args.author_effort.strip()
     return author
+
+
+def _cost(args: argparse.Namespace) -> Optional[dict]:
+    from verifystack import routing
+
+    try:
+        return routing.cost_from_args(args.cost_usd, args.cost_source)
+    except routing.RoutingError as exc:
+        _build_parser().error(str(exc))
+    return None
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -86,6 +102,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_review.add_argument("--threat-model", default=None, metavar="FILE", help="bind a threat model (sha256 in the verdict)")
     p_review.add_argument("--tier", default=None, choices=("light", "standard", "high"), help="--runner: verifier tier (default: required)")
     _add_author(p_review, required=False)
+    _add_cost(p_review)
     _add_scope(p_review)
 
     p_status = sub.add_parser("status", help="verdict state of the current patch-id (always exit 0; a reminder, not a gate)")
@@ -99,6 +116,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_rec = vsub.add_parser("record", help="validate findings, compute and write the verdict (attested_by: self)")
     p_rec.add_argument("--from", dest="source", required=True, metavar="FILE|-", help="findings JSON (- = stdin)")
     _add_author(p_rec, required=True)
+    _add_cost(p_rec)
     p_rec.add_argument("--verifier-effort", default=None,
                        help="effort the verifier ran at (low, medium, high, xhigh, max); without it the verdict is INCONCLUSIVE")
     _add_scope(p_rec)
@@ -126,6 +144,23 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_ci = sub.add_parser("ci", help="CI: vs gate --full, plus vs verdict check when verdict.storage is committed")
     p_ci.add_argument("--base", default=None, help="base ref (default resolution in design §3.2)")
+
+    p_rt = sub.add_parser("routing", help="measured-routing telemetry: assign|link|escape|check (design v0.7)")
+    rsub = p_rt.add_subparsers(dest="routing_command", metavar="<assign|link|escape|check>", parser_class=_Parser)
+    rsub.required = True
+    p_asg = rsub.add_parser("assign", help="at dispatch: print and record the assignment (change id, model, effort) for a brief")
+    p_asg.add_argument("--brief", required=True, metavar="FILE")
+    p_asg.add_argument("--role", required=True, choices=("execution", "reasoning", "researcher"))
+    p_asg.add_argument("--task-class", default=None, help="bugfix|feature|refactor|test|docs|infra (default: the brief's task_class field, else unknown)")
+    p_asg.add_argument("--base", default=None, help="base ref (default resolution as for vs patch-id)")
+    p_asg.add_argument("--json", action="store_true")
+    p_lnk = rsub.add_parser("link", help="record a merge line for each PASS whose content reached the base branch (idempotent)")
+    p_lnk.add_argument("--base", default=None, help="base branch ref (default resolution as for vs patch-id)")
+    p_esc = rsub.add_parser("escape", help="record that a defect escaped a change")
+    p_esc.add_argument("--change-id", required=True)
+    p_esc.add_argument("--source", required=True, choices=("promote-feedback", "revert", "audit"))
+    p_esc.add_argument("--ref", required=True, help="a PR number, commit sha or audit id")
+    rsub.add_parser("check", help="verify the chain, the schema and each verdict_sha256 (0 ok, 1 problems, 2 broken)")
 
     p_dec = sub.add_parser("decision", help="human decisions as data: add (human at a terminal only)|list|show|active|check")
     dsub = p_dec.add_subparsers(dest="decision_command", metavar="<add|list|show|active|check>", parser_class=_Parser)
@@ -303,12 +338,16 @@ def main(argv: Optional[List[str]] = None) -> int:
             from verifystack import runner
 
             return runner.run(Path.cwd(), _author(args), staged=args.staged, base=args.base, tier=args.tier,
-                              threat_model=args.threat_model)
+                              threat_model=args.threat_model, cost=_cost(args))
         if args.tier:
             _build_parser().error("--tier applies to --runner only")
         from verifystack import review
 
         return review.prepare(Path.cwd(), staged=args.staged, base=args.base, threat_model=args.threat_model)
+    if args.command == "routing":
+        from verifystack import routing
+
+        return routing.run(Path.cwd(), args)
     if args.command == "decision":
         from verifystack import decisions
 
@@ -342,7 +381,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             if effort == "":
                 _build_parser().error("--verifier-effort must not be empty")
             return verdict.record(Path.cwd(), args.source, _author(args), staged=args.staged, base=args.base,
-                                  verifier_effort=effort)
+                                  verifier_effort=effort, cost=_cost(args))
         if args.staged and args.ref:
             _build_parser().error("--ref and --staged are mutually exclusive")
         return verdict.check(Path.cwd(), staged=args.staged, base=args.base, ref=args.ref)

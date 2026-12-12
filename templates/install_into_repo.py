@@ -88,10 +88,11 @@ def _verdict_storage(vs_dir: Path) -> str:
 
 
 def render_gitignore(storage: str) -> str:
-    """`.verifystack/.gitignore` (design v0.5 §3.2, D1): run/ always, verdicts/ unless committed."""
+    """`.verifystack/.gitignore` (design v0.5 §3.2, D1): run/ always, verdicts/ and telemetry/ unless committed."""
     lines = ["# Managed by verifystack. Outputs stay local (design v0.5 D1).", "run/"]
     if storage != "committed":
         lines.append("verdicts/")
+        lines.append("telemetry/")  # routing telemetry follows verdict.storage (design v0.7 §4)
     return "\n".join(lines) + "\n"
 
 

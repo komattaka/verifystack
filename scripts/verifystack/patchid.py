@@ -28,6 +28,12 @@ from typing import Dict, List, Optional, Sequence, Tuple
 EMPTY = "empty"
 EXIT_CONFIG = 3
 VERDICT_EXCLUDE = ":(exclude).verifystack/verdicts/**"
+# Routing telemetry (v0.7 §4) is data about reviews, never reviewed code; with committed storage it must not
+# change the patch-id of the change it describes. Only the one store file, as a literal path, and only while it
+# is a regular file in both bound trees: anything else under telemetry/, a symlink or a directory there is
+# part of the patch.
+TELEMETRY_STORE = ".verifystack/telemetry/routing.jsonl"
+TELEMETRY_EXCLUDE = ":(exclude,literal)" + TELEMETRY_STORE
 GATES_RELPATH = Path(".verifystack") / "gates.json"
 BASE_ENV = "VERIFYSTACK_BASE"
 GIT_HOOK_ENV_VARS = (
@@ -222,6 +228,17 @@ def _write_tree(cwd: Path) -> Tuple[int, str, str]:
 def _check_ref_text(ref: str, source: str) -> None:
     if not ref or ref.startswith("-") or any(c in ref for c in "\0\r\n"):
         raise PatchIdError(f"invalid base ref from {source}: {ref!r}")
+
+
+def telemetry_excludes(cwd: Path, binding: "Binding") -> List[str]:
+    """The pathspec that drops the telemetry store from the diff, or none when it is not a plain file."""
+    for tree in (binding.base_tree, binding.head_tree):
+        if not tree:
+            continue
+        rc, out, _ = _git_real(cwd, "ls-tree", tree, "--", TELEMETRY_STORE)
+        if rc != 0 or (out and not out.startswith("100644 blob ")):
+            return []
+    return [TELEMETRY_EXCLUDE]
 
 
 def _rev(cwd: Path, spec: str) -> Optional[str]:
@@ -551,7 +568,7 @@ def _empty_tree(iso: _IsolatedGit) -> str:
 def _pinned_diff(iso: _IsolatedGit, binding: Binding) -> bytes:
     if not binding.base_tree:
         binding.base_tree = _empty_tree(iso)
-    proc = iso.run([*_PINNED_DIFF_ARGS, binding.base_tree, binding.head_tree, "--", ".", VERDICT_EXCLUDE])
+    proc = iso.run([*_PINNED_DIFF_ARGS, binding.base_tree, binding.head_tree, "--", ".", VERDICT_EXCLUDE, *telemetry_excludes(iso._cwd, binding)])
     if proc.returncode != 0:
         raise PatchIdError(f"git diff failed: {proc.stderr.decode('utf-8', 'replace').strip()}")
     return proc.stdout

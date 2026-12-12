@@ -128,7 +128,7 @@ def _tree_digest(root: Path) -> Dict[str, str]:
     out: Dict[str, str] = {}
     for path in sorted(root.rglob("*")):
         rel = path.relative_to(root).as_posix()
-        if rel == ".git" or rel.startswith((".git/", ".verifystack/run/", ".verifystack/verdicts/")):
+        if rel == ".git" or rel.startswith((".git/", ".verifystack/run/", ".verifystack/verdicts/", ".verifystack/telemetry/")):
             continue
         if path.is_file():
             out[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -142,7 +142,7 @@ class RunnerRepoCase(RepoCase):
         super().setUp()
         self.fake = self.out / "fake_verifier.py"
         self.fake.write_text(FAKE, encoding="utf-8")
-        self.write(".verifystack/.gitignore", b"run/\nverdicts/\n")  # as the installer writes it (D1)
+        self.write(".verifystack/.gitignore", b"run/\nverdicts/\ntelemetry/\n")  # as the installer writes it (D1)
         self.commit("ignore vs outputs")
 
     def configure(self, mode: str, extract: str = "raw", extra_argv: Optional[List[str]] = None,

@@ -27,6 +27,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -61,6 +62,9 @@ DEFAULT_LOCK_WAIT = 300.0
 LOCK_NAME = "verifystack-gate.lock"
 # Untracked files under these are verifystack's own outputs, not a dirty tree.
 OWN_OUTPUT_PREFIXES = (".verifystack/run/", ".verifystack/verdicts/")
+# Routing telemetry (v0.7 §4) is data about reviews: the one store file, while it is a regular file, is excluded
+# from the patch-id, so any state of it leaves the tree describing the same patch. Nothing else is exempt.
+TELEMETRY_STORE = patchid.TELEMETRY_STORE
 LAYER1_SCHEMA = "verifystack/layer1@1"
 
 CODE_CHECK_EXTENSIONS = {
@@ -172,6 +176,19 @@ def collect_working_diff(repo_root: Path, base_ref: Optional[str] = None) -> str
     return "\n".join(parts).strip()
 
 
+def _telemetry_store_exempt(repo_root: Path, path: str) -> bool:
+    """The exact store path, and not a symlink or directory (a missing file is excluded from the patch as well)."""
+    if path != TELEMETRY_STORE:
+        return False
+    try:
+        mode = (Path(repo_root) / path).lstat().st_mode
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return stat.S_ISREG(mode)
+
+
 def tree_dirty_paths(repo_root: Path, staged_scope: bool) -> List[str]:
     """Paths that make the tree not clean. Staged scope: only unstaged edits to tracked files."""
     proc = _git(repo_root, "status", "--porcelain=v1", "-z", "--untracked-files=all")
@@ -186,9 +203,14 @@ def tree_dirty_paths(repo_root: Path, staged_scope: bool) -> List[str]:
         if len(tok) < 4:
             continue
         x, y, path = tok[0], tok[1], tok[3:]
+        orig = None
         if x in "RC":
+            orig = tokens[i] if i < len(tokens) else ""
             i += 1  # the original path follows as its own token
-        if x == "?" and y == "?":
+        before = len(dirty)
+        if _telemetry_store_exempt(repo_root, path):
+            pass  # excluded from the patch-id; a rename or copy into it still has an original path, checked below
+        elif x == "?" and y == "?":
             if not staged_scope and not path.startswith(OWN_OUTPUT_PREFIXES):
                 dirty.append(path)
         elif x == "!":
@@ -198,6 +220,10 @@ def tree_dirty_paths(repo_root: Path, staged_scope: bool) -> List[str]:
                 dirty.append(path)
         else:
             dirty.append(path)
+        # the original path of a rename or copy is a change of its own (it is deleted or left behind): never let
+        # the new path hide it
+        if orig and not _telemetry_store_exempt(repo_root, orig) and (len(dirty) > before or not staged_scope):
+            dirty.append(orig)
     return dirty
 
 

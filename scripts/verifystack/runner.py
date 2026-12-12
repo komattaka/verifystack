@@ -935,6 +935,7 @@ def run(
     base: Optional[str] = None,
     tier: Optional[str] = None,
     threat_model: Optional[str] = None,
+    cost: Optional[Dict[str, Any]] = None,
 ) -> int:
     """`vs review --runner`: launch the verifier, extract, compute and write the verdict."""
     try:
@@ -1080,4 +1081,5 @@ def run(
             print("  the verdict below still requires complete, schema-valid findings (D9)")
     verdict._print_outcome(f"patch-id {binding.patch_id}, attested_by vs", outcome)
     print(f"  written: {out.relative_to(root).as_posix()}")
+    verdict.record_telemetry(root, doc, cost)
     return {"PASS": verdict.EXIT_PASS, "FAIL": verdict.EXIT_FAIL}.get(outcome.verdict, verdict.EXIT_INCONCLUSIVE)
