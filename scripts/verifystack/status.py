@@ -25,7 +25,7 @@ def _next(scope: List[str]) -> List[str]:
     s = (" " + " ".join(scope)) if scope else ""
     return [
         f"{VS} gate --full{s}",
-        f"{VS} review --runner{s} --author-tool <tool> --author-model <model> --author-tier <tier>",
+        f"{VS} review --runner{s} --author-tool <tool> --author-model <model> --author-tier <tier> --author-effort <effort>",
         f"{VS} verdict check{s}",
     ]
 

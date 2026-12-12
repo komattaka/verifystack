@@ -1,0 +1,514 @@
+#!/usr/bin/env python3
+"""v0.7 §6: `vs verdict check` compares the verifier's actual model and effort, not only the tier labels."""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+from unittest import mock
+
+KIT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(KIT_ROOT / "scripts"))
+sys.path.insert(0, str(KIT_ROOT / "templates"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from test_verdict import RepoCase, _finding  # noqa: E402
+from validate_kit import validate_kit  # noqa: E402
+from verifystack import findings, profiles, verdict  # noqa: E402
+
+PROFILE_NAMES = ("generic", "antigravity", "claude-code", "codex", "grok-build")
+
+
+def _profile_text(name: str = "claude-code") -> str:
+    return (KIT_ROOT / "profiles" / f"{name}.yaml").read_text(encoding="utf-8")
+
+
+def _doc(required: str, verifier: Optional[Dict[str, Any]], author: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    ver = {"tool": "v", "model": "sonnet", "model_family": "fam-v", "tier": "standard", "effort": "medium",
+           "attested_by": "self"}
+    ver.update(verifier or {})
+    auth = {"tool": "a", "model": "sonnet", "model_family": "fam-a", "tier": "standard", "effort": "medium"}
+    auth.update(author or {})
+    return {"required_tier": required, "verifier": ver, "author": auth, "runner": None, "earlier_authors": []}
+
+
+class StrengthCase(unittest.TestCase):
+    """`strength_problems` on a plain directory holding only a profile (no git needed)."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.mkdtemp(prefix="vs-str-")
+        self.addCleanup(shutil.rmtree, self._tmp, True)
+        self.root = Path(self._tmp)
+
+    def install(self, text: Optional[str]) -> None:
+        if text is not None:
+            path = self.root / ".verifystack" / "profile.yaml"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+
+    def problems(self, doc: Dict[str, Any], profile: Optional[str] = "default",
+                 launched: Optional[Dict[str, Optional[str]]] = None) -> List[str]:
+        self.install(_profile_text() if profile == "default" else profile)
+        return verdict.strength_problems(self.root, doc, launched)
+
+
+class StrengthRankTests(StrengthCase):
+    def test_a_strong_enough_verifier_passes(self) -> None:
+        for required, model, effort in (
+            ("light", "haiku", "low"),
+            ("standard", "sonnet", "medium"),
+            ("standard", "opus", "medium"),
+            ("high", "opus", "high"),
+            ("high", "opus", "max"),
+        ):
+            with self.subTest((required, model, effort)):
+                doc = _doc(required, {"model": model, "effort": effort}, {"model": "sonnet", "effort": "medium"})
+                self.assertEqual(self.problems(doc), [])
+
+    def test_the_label_passes_but_the_actual_model_is_too_weak(self) -> None:
+        # tier label `standard` is what a lazy or careless caller writes; the model is the light one
+        doc = _doc("standard", {"model": "haiku", "effort": "low", "tier": "standard"})
+        out = self.problems(doc)
+        self.assertEqual(len(out), 1, out)
+        self.assertIn("haiku/low is strength light, below the required tier standard", out[0])
+        outcome = verdict.compute(_doc_for_compute(doc), "b" * 64, lambda p, l: None, out)
+        self.assertEqual(outcome.verdict, "INCONCLUSIVE")
+        # and a standard model at a weak effort
+        weak = _doc("high", {"model": "sonnet", "effort": "max", "tier": "high"})
+        self.assertTrue(any("below the required tier high" in p for p in self.problems(weak)))
+
+    def test_r4_at_high_the_verifier_may_not_be_below_the_author_on_effort(self) -> None:
+        doc = _doc("high", {"model": "opus", "effort": "high"}, {"model": "opus", "effort": "max"})
+        out = self.problems(doc)
+        self.assertEqual(len(out), 1, out)
+        self.assertIn("below the author opus/max", out[0])
+        same = _doc("high", {"model": "opus", "effort": "max"}, {"model": "opus", "effort": "max"})
+        self.assertEqual(self.problems(same), [])
+        # model higher but effort lower is a mixed change: not at least the author
+        mixed = _doc("high", {"model": "opus", "effort": "high"}, {"model": "sonnet", "effort": "max"})
+        self.assertTrue(any("below the author sonnet/max" in p for p in self.problems(mixed)))
+
+    def test_r4_is_not_extended_below_high(self) -> None:
+        doc = _doc("standard", {"model": "sonnet", "effort": "medium"}, {"model": "opus", "effort": "max"})
+        self.assertEqual(self.problems(doc), [])
+        doc["author"].pop("effort")  # not even needed there
+        self.assertEqual(self.problems(doc), [])
+
+    def test_r4_needs_the_author_effort(self) -> None:
+        doc = _doc("high", {"model": "opus", "effort": "high"}, {"model": "opus", "effort": None})
+        out = self.problems(doc)
+        self.assertTrue(any("author effort is missing" in p and "--author-effort" in p for p in out), out)
+
+    def test_an_unknown_model_or_effort_is_never_a_pass(self) -> None:
+        for model, effort in (("mystery", "high"), ("opus", "ultra"), ("sonnet", "xhigh")):
+            with self.subTest((model, effort)):
+                out = self.problems(_doc("light", {"model": model, "effort": effort}))
+                self.assertEqual(len(out), 1, out)
+                self.assertIn(f"{model}/{effort} is not in verifier_strength", out[0])
+                self.assertIn("--verifier-effort", out[0])
+                self.assertIn("kit-default mapping", out[0])
+
+    def test_a_missing_effort_or_model_says_how_to_fix_it(self) -> None:
+        out = self.problems(_doc("light", {"effort": None}))
+        self.assertTrue(any("verifier effort is missing" in p and "--verifier-effort" in p for p in out), out)
+        out = self.problems(_doc("light", {"model": None}))
+        self.assertTrue(any("verifier model is missing" in p for p in out), out)
+        out = self.problems(_doc("light", {"effort": "  "}))
+        self.assertTrue(any("effort is missing" in p for p in out), out)
+
+    def test_lookups_ignore_case_and_padding(self) -> None:
+        self.assertEqual(self.problems(_doc("standard", {"model": " Sonnet ", "effort": "MEDIUM"})), [])
+
+    def test_cross_family_verifiers_are_mapped(self) -> None:
+        # a claude-code repository, an author on claude, a verifier on another family (R5)
+        astra = _doc("high", {"model": "gpt-6.2-astra", "effort": "high", "model_family": "gpt"},
+                     {"model": "opus", "effort": "high", "model_family": "claude"})
+        self.assertEqual(self.problems(astra), [])
+        luna = _doc("standard", {"model": "gpt-6-luna", "effort": "low", "model_family": "gpt"})
+        self.assertTrue(any("gpt-6-luna/low is strength light" in p for p in self.problems(luna)))
+        gemini = _doc("high", {"model": "gemini-4-neon-high", "effort": "high", "model_family": "gemini"},
+                      {"model": "opus", "effort": "high", "model_family": "claude"})
+        self.assertEqual(self.problems(gemini), [])
+        # the same family cannot be ordered across models the profile does not order together
+        unordered = _doc("high", {"model": "gpt-6.2-astra", "effort": "high", "model_family": "claude"},
+                         {"model": "opus", "effort": "high", "model_family": "claude"})
+        self.assertTrue(any("cannot order author" in p for p in self.problems(unordered)))
+        # an author the map does not know cannot be compared either
+        odd = _doc("high", {"model": "gpt-6.2-astra", "effort": "high", "model_family": "gpt"},
+                   {"model": "mystery", "effort": "high", "model_family": "claude"})
+        self.assertTrue(any("author mystery/high is not in verifier_strength" in p for p in self.problems(odd)))
+
+    def test_a_launched_verifiers_family_is_the_runner_declared_one(self) -> None:
+        doc = _doc("high", {"model": "gpt-6.2-astra", "effort": "high", "model_family": "claude", "attested_by": "vs"},
+                   {"model": "opus", "effort": "high", "model_family": "claude"})
+        doc["runner"] = {"model_family": "gpt", "tool": "claude-code"}  # D15: the runner config, not the verifier's claim
+        self.assertEqual(self.problems(doc, launched={"model": "gpt-6.2-astra", "effort": "high"}), [])
+
+    def test_r4_compares_with_the_strongest_author_of_any_round(self) -> None:
+        earlier = [{"model": "opus", "effort": "max", "model_family": "claude"}]
+        doc = _doc("high", {"model": "opus", "effort": "high"}, {"model": "sonnet", "effort": "medium"})
+        doc["earlier_authors"] = earlier
+        out = self.problems(doc)
+        self.assertEqual(len(out), 1, out)
+        self.assertIn("below the round 1 author opus/max", out[0])
+        doc["verifier"]["effort"] = "max"
+        self.assertEqual(self.problems(doc), [])
+        # an earlier round whose author is unknown (or an unreadable verdict) is never skipped
+        for unknown in ({"model": None, "effort": None, "model_family": None}, {"model": "opus", "effort": None, "model_family": "claude"}):
+            doc["earlier_authors"] = [unknown]
+            self.assertTrue(any("round 1 author" in p and "missing" in p for p in self.problems(doc)), unknown)
+        # a verdict that does not record the earlier rounds at all cannot be trusted at high
+        del doc["earlier_authors"]
+        self.assertTrue(any("earlier rounds' authors are not recorded" in p for p in self.problems(doc)))
+        # below high the earlier rounds do not matter
+        low = _doc("standard", None)
+        low["earlier_authors"] = [{"model": None, "effort": None, "model_family": None}]
+        self.assertEqual(self.problems(low), [])
+
+    def test_the_cross_family_branch_also_orders_the_efforts(self) -> None:
+        weak = _doc("high", {"model": "gpt-6.2-astra", "effort": "high", "model_family": "gpt"},
+                    {"model": "opus", "effort": "xhigh", "model_family": "claude"})
+        out = self.problems(weak)
+        self.assertEqual(len(out), 1, out)
+        self.assertIn("verifier effort high is below the author effort xhigh", out[0])
+        ok = _doc("high", {"model": "gpt-6.2-astra", "effort": "high", "model_family": "gpt"},
+                  {"model": "opus", "effort": "medium", "model_family": "claude"})
+        self.assertEqual(self.problems(ok), [])
+
+    def test_the_profile_must_describe_the_tool_that_ran(self) -> None:
+        doc = _doc("standard", {"attested_by": "vs"})
+        doc["runner"] = {"tool": "codex", "model_family": "fam-v"}
+        launched = {"model": "sonnet", "effort": "medium"}
+        out = self.problems(doc, launched=launched)
+        self.assertEqual(len(out), 1, out)
+        self.assertIn("harness 'claude-code' but the verifier was launched by runner tool 'codex'", out[0])
+        doc["runner"]["tool"] = "claude-code"
+        self.assertEqual(self.problems(doc, launched=launched), [])
+
+    def test_an_attested_verifier_is_judged_by_what_vs_launched_not_by_its_claim(self) -> None:
+        doc = _doc("high", {"model": "opus", "effort": "max", "attested_by": "vs"}, {"model": "sonnet", "effort": "medium"})
+        doc["runner"] = {"tool": "claude-code", "model_family": "fam-v"}
+        out = self.problems(doc, launched={"model": None, "effort": None})
+        self.assertTrue(any("verifier model is missing or was not passed" in p and "{effort}" in p for p in out), out)
+        out = self.problems(doc, launched={"model": "opus", "effort": None})
+        self.assertTrue(any("verifier effort is missing" in p and "runner argv" in p for p in out), out)
+        self.assertEqual(self.problems(doc, launched={"model": "opus", "effort": "max"}), [])
+        self.assertTrue(self.problems(doc))  # no attestation facts at all: nothing is known
+
+    def test_no_installed_profile_is_inconclusive_not_a_pass(self) -> None:
+        out = verdict.strength_problems(self.root, _doc("light", None))
+        self.assertEqual(len(out), 1)
+        self.assertIn("no installed profile", out[0])
+
+    def test_a_harness_without_a_kit_default_cannot_define_its_own_map(self) -> None:
+        for harness in ("homegrown", "../claude-code"):
+            with self.subTest(harness):
+                text = _profile_text().replace("harness: claude-code", f"harness: {harness}")
+                out = self.problems(_doc("light", None), text)
+                self.assertEqual(len(out), 1, out)
+                self.assertIn("verifier strength cannot be checked", out[0])
+
+
+def _doc_for_compute(doc: Dict[str, Any]) -> Dict[str, Any]:
+    """A full document for ``verdict.compute`` (everything else clean) carrying this verifier and author."""
+    import test_verdict as tv
+
+    full = tv._doc(required_tier=doc["required_tier"])
+    full["verifier"].update(doc["verifier"])
+    full["verifier"].update(context="unattested", isolation="none", attested_by="self")
+    full["author"].update(doc["author"])
+    full["author"]["tier"] = "light"
+    return full
+
+
+class KitDefaultIntegrityTests(StrengthCase):
+    """The installed copy of the kit default lives in the repository: it must be the one the core ships."""
+
+    def kit_copy(self, name: str, text: str) -> Path:
+        kit = self.root / "kit"
+        shutil.copytree(KIT_ROOT / "profiles", kit / "profiles", dirs_exist_ok=True)
+        (kit / "profiles" / f"{name}.yaml").write_text(text, encoding="utf-8")
+        return kit
+
+    def test_an_edited_kit_default_with_a_matching_repository_profile_is_refused(self) -> None:
+        # the attack: raise a rank in .verifystack/profiles/ and mirror it in .verifystack/profile.yaml
+        inflated = _profile_text().replace("haiku: {low: light,", "haiku: {low: high,")
+        kit = self.kit_copy("claude-code", inflated)
+        doc = _doc("high", {"model": "haiku", "effort": "low"}, {"model": "haiku", "effort": "low"})
+        with mock.patch.object(findings, "kit_dir", return_value=kit):
+            out = self.problems(doc, inflated)
+        self.assertEqual(len(out), 1, out)
+        self.assertIn("differs from the one this core ships", out[0])
+        self.assertIn("reinstall the kit", out[0])
+
+    def test_an_unedited_or_crlf_copy_is_accepted(self) -> None:
+        for text in (_profile_text(), _profile_text().replace("\n", "\r\n")):
+            kit = self.kit_copy("claude-code", "")
+            (kit / "profiles" / "claude-code.yaml").write_bytes(text.encode("utf-8"))
+            with mock.patch.object(findings, "kit_dir", return_value=kit):
+                self.assertEqual(self.problems(_doc("standard", None)), [])
+
+    def test_a_harness_the_core_has_no_hash_for_is_refused(self) -> None:
+        text = _profile_text().replace("harness: claude-code", "harness: homegrown")
+        kit = self.kit_copy("homegrown", text)
+        with mock.patch.object(findings, "kit_dir", return_value=kit):
+            out = self.problems(_doc("light", None), text)
+        self.assertIn("ships no hash", out[0])
+
+    def test_validate_kit_flags_a_stale_or_missing_hash(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            copy_root = Path(tmp) / "kit"
+            shutil.copytree(KIT_ROOT, copy_root, ignore=shutil.ignore_patterns(".git", "__pycache__"))
+            self.assertEqual(validate_kit(copy_root), (True, []))
+            target = copy_root / "profiles" / "codex.yaml"
+            target.write_text(target.read_text(encoding="utf-8") + "# edited\n", encoding="utf-8")
+            ok, errors = validate_kit(copy_root)
+            self.assertFalse(ok)
+            self.assertTrue(any("does not match profiles/codex.yaml" in e and '"codex": "' in e for e in errors), errors)
+            table = copy_root / "scripts" / "verifystack" / "profile_hashes.py"
+            table.write_text(re.sub(r'^    "grok-build".*\n', "", table.read_text(encoding="utf-8"), flags=re.M), encoding="utf-8")
+            ok, errors = validate_kit(copy_root)
+            self.assertTrue(any("does not match profiles/grok-build.yaml" in e for e in errors), errors)
+
+
+class RepositoryOverrideTests(StrengthCase):
+    def with_override(self, strength_lines: str) -> str:
+        text = _profile_text()
+        return text.replace("verifier_strength:\n", "verifier_strength:\n" + strength_lines, 1)
+
+    def test_raising_a_rank_is_refused(self) -> None:
+        # haiku/low is `light` in the kit default; the repository would make it `high`
+        text = _profile_text().replace("haiku: {low: light,", "haiku: {low: high,")
+        out = self.problems(_doc("high", {"model": "haiku", "effort": "low"}, {"model": "haiku", "effort": "low"}), text)
+        self.assertEqual(len(out), 1, out)
+        self.assertIn("raises verifier_strength haiku/low to high (kit default: light)", out[0])
+        self.assertIn("trace-eval Mode B", out[0])
+        self.assertIn("decision", out[0])
+
+    def test_adding_an_entry_is_refused(self) -> None:
+        text = self.with_override("  homebrew-1: {high: high}\n")
+        out = self.problems(_doc("light", None), text)
+        self.assertEqual(len(out), 1, out)
+        self.assertIn("adds verifier_strength homebrew-1/high: high (not in the kit default)", out[0])
+        self.assertIn("trace-eval Mode B", out[0])
+        # even an entry that lowers nothing and raises nothing, with a rank below the required tier
+        text = self.with_override("  homebrew-1: {low: light}\n")
+        self.assertIn("adds verifier_strength", self.problems(_doc("light", None), text)[0])
+
+    def test_changing_the_orders_is_refused(self) -> None:
+        text = _profile_text().replace("model_order: haiku < sonnet < opus", "model_order: opus < sonnet < haiku")
+        out = self.problems(_doc("light", None), text)
+        self.assertEqual(len(out), 1, out)
+        self.assertIn("changes model_order", out[0])
+        text = _profile_text().replace("effort_order: low < medium", "effort_order: medium < low")
+        self.assertIn("changes effort_order", self.problems(_doc("light", None), text)[0])
+
+    def test_lowering_a_rank_is_allowed_and_takes_effect(self) -> None:
+        text = _profile_text().replace("opus: {low: standard, medium: standard, high: high,",
+                                       "opus: {low: standard, medium: standard, high: standard,")
+        # opus/high is now only `standard`: allowed as a lowering, and it no longer satisfies `high`
+        out = self.problems(_doc("high", {"model": "opus", "effort": "high"}, {"model": "sonnet", "effort": "medium"}), text)
+        self.assertEqual(len(out), 1, out)
+        self.assertIn("opus/high is strength standard, below the required tier high", out[0])
+        self.assertNotIn("trace-eval", out[0])
+        # and at the tier it still meets, nothing is said
+        self.assertEqual(self.problems(_doc("standard", {"model": "opus", "effort": "high"}), text), [])
+        # a repository that restates the kit default exactly is no override at all
+        self.assertEqual(self.problems(_doc("standard", None), _profile_text()), [])
+
+    def test_a_repository_profile_without_the_strength_keys_inherits_the_kit_default(self) -> None:
+        text = re.sub(r"\n# Verifier strength.*?\n\nroles:", "\n\nroles:", _profile_text(), flags=re.S)
+        self.assertNotIn("verifier_strength", text)
+        profiles.parse(text)  # still a valid profile (installed before v0.7)
+        self.assertEqual(self.problems(_doc("standard", None), text), [])
+        self.assertTrue(self.problems(_doc("standard", {"model": "haiku", "effort": "low"}), text))
+
+
+class ProfileFileTests(unittest.TestCase):
+    def test_every_kit_default_carries_the_strength_data_consistent_with_its_tiers(self) -> None:
+        for name in PROFILE_NAMES:
+            with self.subTest(name):
+                kit = profiles.load_kit_default(name)
+                self.assertEqual(kit.effort_order, ["low", "medium", "high", "xhigh", "max"])
+                self.assertTrue(kit.model_order and kit.verifier_strength)
+                table = profiles.effective_strength(None, kit)
+                for tier, spec in kit.tiers.items():
+                    rank = table[profiles.norm(spec["model"])][profiles.norm(spec["effort"])]
+                    self.assertGreaterEqual(profiles.TIER_RANK[rank], profiles.TIER_RANK[tier], (name, tier))
+
+    def test_the_kit_default_ranks_the_other_families_tier_models(self) -> None:
+        for name in PROFILE_NAMES:
+            kit = profiles.load_kit_default(name)
+            table = profiles.effective_strength(None, kit)
+            for other in ("claude-code", "codex", "antigravity"):
+                for tier, spec in profiles.load_kit_default(other).tiers.items():
+                    rank = table.get(profiles.norm(spec["model"]), {}).get(profiles.norm(spec["effort"]))
+                    self.assertEqual(rank, tier, (name, other, tier))
+
+    def test_structure_errors_are_reported(self) -> None:
+        base = profiles.validate(__import__("verifystack.miniyaml", fromlist=["loads"]).loads(_profile_text()))
+        self.assertEqual(base, [])
+        for old, new, needle in (
+            ("model_order: haiku < sonnet < opus", "model_order: haiku < haiku", "model_order"),
+            ("effort_order: low < medium < high < xhigh < max", "effort_order: low < < max", "effort_order"),
+            ("opus: {low: standard,", "opus: {low: strong,", "must be one of"),
+            ("opus: {low: standard,", "opus: {ultra: standard,", "not in effort_order"),
+        ):
+            with self.subTest(needle):
+                with self.assertRaises(profiles.ProfileError) as ctx:
+                    profiles.parse(_profile_text().replace(old, new, 1))
+                self.assertIn(needle, ctx.exception.message)
+
+    def test_validate_kit_requires_the_strength_data_in_every_kit_profile(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            copy_root = Path(tmp) / "kit"
+            shutil.copytree(KIT_ROOT, copy_root, ignore=shutil.ignore_patterns(".git", "__pycache__"))
+            ok, errors = validate_kit(copy_root)
+            self.assertTrue(ok, errors)
+            target = copy_root / "profiles" / "codex.yaml"
+            text = target.read_text(encoding="utf-8")
+            # a tier model that the strength map ranks below its tier
+            target.write_text(text.replace("gpt-6.2-astra: {low: standard, medium: standard, high: high,",
+                                           "gpt-6.2-astra: {low: standard, medium: standard, high: standard,"), encoding="utf-8")
+            ok, errors = validate_kit(copy_root)
+            self.assertFalse(ok)
+            self.assertTrue(any("below high" in e for e in errors), errors)
+            target.write_text(re.sub(r"^model_order:.*\n", "", text, flags=re.M), encoding="utf-8")
+            ok, errors = validate_kit(copy_root)
+            self.assertFalse(ok)
+            self.assertTrue(any("model_order is required" in e for e in errors), errors)
+
+
+# --------------------------------------------------------------------------- end to end
+
+
+class StrengthEndToEndTests(RepoCase):
+    """`vs verdict record` and `vs verdict check` in a repository with the kit default profile installed."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.write("src/extra.py", b"y = 2\n")  # two files exceed verdict.small: required tier standard
+        self.commit("second file")
+        self.gate()
+
+    def record_with(self, model: str, effort: Optional[str], tier: str = "standard") -> Any:
+        doc = json.loads(self.findings_file(paths=["src/rate.py", "src/extra.py"]).read_text(encoding="utf-8"))
+        doc["verifier"].update(model=model, tier=tier)
+        path = self.out / "strength.json"
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        extra = ["--verifier-effort", effort] if effort is not None else []
+        return self.vs("verdict", "record", "--from", str(path), "--author-tool", "fake", "--author-model", "sonnet",
+                       "--author-tier", "standard", "--author-effort", "medium", *extra, "--base", "main")
+
+    def test_a_strong_enough_verifier_passes_and_records_the_effort(self) -> None:
+        proc = self.record_with("sonnet", "medium")
+        self.assertEqual(proc.returncode, 0, self.out_text(proc))
+        doc = self.verdict_doc()
+        self.assertEqual(doc["required_tier"], "standard")
+        self.assertEqual(doc["verifier"]["effort"], "medium")
+        self.assertEqual(doc["author"]["effort"], "medium")
+        self.assertEqual(self.check().returncode, 0)
+
+    def test_the_label_passes_but_the_model_is_weaker(self) -> None:
+        proc = self.record_with("haiku", "low", tier="standard")
+        self.assertEqual(proc.returncode, 2, self.out_text(proc))
+        self.assertIn("haiku/low is strength light, below the required tier standard", self.out_text(proc))
+        chk = self.check()
+        self.assertEqual(chk.returncode, 2, self.out_text(chk))
+
+    def test_a_missing_effort_is_inconclusive_with_the_fix(self) -> None:
+        proc = self.record_with("sonnet", None)
+        self.assertEqual(proc.returncode, 2, self.out_text(proc))
+        self.assertIn("--verifier-effort", self.out_text(proc))
+        self.assertIsNone(self.verdict_doc()["verifier"]["effort"])
+
+    def test_an_unknown_model_is_inconclusive(self) -> None:
+        proc = self.record_with("mystery-9", "high")
+        self.assertEqual(proc.returncode, 2, self.out_text(proc))
+        self.assertIn("mystery-9/high is not in verifier_strength", self.out_text(proc))
+
+    def test_an_old_verdict_without_effort_is_inconclusive_with_a_clear_reason(self) -> None:
+        self.assertEqual(self.record_with("sonnet", "medium").returncode, 0)
+        path = self.repo / ".verifystack" / "verdicts" / f"{self.patch_id()}.json"
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        del doc["verifier"]["effort"]  # what a verdict recorded before v0.7 looks like
+        del doc["author"]["effort"]
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        chk = self.check()
+        self.assertEqual(chk.returncode, 2, self.out_text(chk))
+        text = self.out_text(chk)
+        self.assertIn("verifier effort is missing", text)
+        self.assertIn("re-run the review", text)
+
+    def test_the_effort_flags_are_validated(self) -> None:
+        proc = self.record_with("sonnet", "   ")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("--verifier-effort must not be empty", self.out_text(proc))
+
+    def test_a_repository_override_that_raises_a_rank_is_refused_end_to_end(self) -> None:
+        self.assertEqual(self.record_with("sonnet", "medium").returncode, 0)
+        profile = self.repo / ".verifystack" / "profile.yaml"
+        profile.write_text(profile.read_text(encoding="utf-8").replace("haiku: {low: light,", "haiku: {low: high,"),
+                           encoding="utf-8")
+        chk = self.check()
+        self.assertEqual(chk.returncode, 2, self.out_text(chk))
+        self.assertIn("trace-eval Mode B", self.out_text(chk))
+        # restating the kit default is no override
+        profile.write_text(_profile_text(), encoding="utf-8")
+        self.assertEqual(self.check().returncode, 0)
+        # lowering is allowed, but it takes effect: sonnet/medium is now `light`, below the required standard
+        profile.write_text(_profile_text().replace("sonnet: {low: light, medium: standard,",
+                                                   "sonnet: {low: light, medium: light,"), encoding="utf-8")
+        chk = self.check()
+        self.assertEqual(chk.returncode, 2, self.out_text(chk))
+        self.assertIn("sonnet/medium is strength light, below the required tier standard", self.out_text(chk))
+        self.assertNotIn("trace-eval", self.out_text(chk))
+
+    def record_round(self, author: tuple, verifier: tuple, items: Optional[List[Dict[str, Any]]] = None) -> Any:
+        doc = json.loads(self.findings_file(items, paths=["src/rate.py", "src/extra.py"]).read_text(encoding="utf-8"))
+        doc["verifier"].update(model=verifier[0], tier="high")
+        path = self.out / "round.json"
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        return self.vs("verdict", "record", "--from", str(path), "--author-tool", "fake", "--author-model", author[0],
+                       "--author-tier", "high", "--author-effort", author[1], "--verifier-effort", verifier[1], "--base", "main")
+
+    def test_earlier_rounds_are_recorded_and_bind_r4_at_high(self) -> None:
+        self.write(".verifystack/gates.json", b'{"quality_gate_commands": [], "verdict": {"high_risk_paths": ["src/**"]}}\n')
+        self.commit("high-risk paths")
+        self.gate()
+        proc = self.record_round(("opus", "max"), ("opus", "max"), [_finding(status="CONFIRMED", path="src/rate.py", line=1)])
+        self.assertEqual(proc.returncode, 1, self.out_text(proc))  # round 1: FAIL
+        self.write("src/rate.py", b"def rate(x):\n    return round(x, 3)\n")
+        self.commit("fix")
+        self.gate()
+        proc = self.record_round(("sonnet", "medium"), ("opus", "high"))  # weaker author, but round 1 was opus/max
+        self.assertEqual(proc.returncode, 2, self.out_text(proc))
+        doc = self.verdict_doc()
+        self.assertEqual(doc["required_tier"], "high")
+        self.assertEqual(doc["earlier_authors"], [{"model": "opus", "effort": "max", "model_family": "unknown"}])
+        self.assertIn("below the round 1 author opus/max", self.out_text(proc))
+        proc = self.record_round(("sonnet", "medium"), ("opus", "max"))
+        self.assertNotIn("below the round 1 author", self.out_text(proc))  # (still INCONCLUSIVE: self-attested at high)
+
+    def test_an_unreadable_verdict_file_is_an_unknown_earlier_round(self) -> None:
+        (self.repo / ".verifystack" / "verdicts").mkdir(parents=True, exist_ok=True)
+        (self.repo / ".verifystack" / "verdicts" / "junk.json").write_text("{not json", encoding="utf-8")
+        self.assertEqual(self.record_with("sonnet", "medium").returncode, 0)  # not needed below high
+        self.assertEqual(self.verdict_doc()["earlier_authors"], [{"model": None, "effort": None, "model_family": None}])
+
+    def test_the_review_flags_carry_effort(self) -> None:
+        help_text = self.out_text(self.vs("review", "--help"))
+        self.assertIn("--author-effort", help_text)
+        record_help = self.out_text(self.vs("verdict", "record", "--help"))
+        self.assertIn("--author-effort", record_help)
+        self.assertIn("--verifier-effort", record_help)
+
+
+if __name__ == "__main__":
+    unittest.main()

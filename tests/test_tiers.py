@@ -238,7 +238,7 @@ class LadderRepoTests(tv.RepoCase):
         self.commit(f"round {n}")
         path = self.findings_file([tv._finding(status="CONFIRMED", line=1, root_cause=cause)], name=f"r{n}.json")
         return self.vs("verdict", "record", "--from", str(path), "--author-tool", "t", "--author-model", "m",
-                       "--author-tier", tier, "--base", "main")
+                       "--author-tier", tier, "--author-effort", "medium", "--verifier-effort", "medium", "--base", "main")
 
     def status(self) -> Dict[str, Any]:
         proc = self.vs("status", "--json", "--base", "main")
@@ -292,7 +292,9 @@ class ProfileRepoTests(tv.RepoCase):
     def install_profile(self, text: str) -> None:
         self.git("checkout", "-q", "main")
         self.write(".verifystack/profile.yaml", text.encode("utf-8"))
-        self.commit("profile")
+        self.git("add", "-A")
+        if self.git("status", "--porcelain"):  # the base already carries the kit default claude-code profile
+            self.commit("profile")
         self.git("checkout", "-q", "feature")
         self.git("rebase", "-q", "main")
 
@@ -302,7 +304,8 @@ class ProfileRepoTests(tv.RepoCase):
     def record_family(self, family: str) -> Any:
         path = self.findings_file()
         return self.vs("verdict", "record", "--from", str(path), "--author-tool", "t", "--author-model", "m",
-                       "--author-tier", "standard", "--author-family", family, "--base", "main")
+                       "--author-tier", "standard", "--author-family", family, "--verifier-effort", "medium",
+                       "--base", "main")
 
     def test_cross_family_profile_is_enforced_end_to_end(self) -> None:
         self.install_profile(self.profile_text("grok-build"))
@@ -339,7 +342,11 @@ class ProfileRepoTests(tv.RepoCase):
         rcfg = runner.parse_runner({"tool": "t", "argv": ["x"], "extract": "raw"})
         legacy = runner.parse_runner({"tool": "t", "argv": ["x"], "extract": "raw",
                                       "tiers": {"high": {"model": "legacy", "effort": "low"}}})
+        profile_path = self.repo / ".verifystack" / "profile.yaml"
+        installed = profile_path.read_bytes()
+        profile_path.unlink()
         self.assertEqual(runner.launch_tiers(self.repo, legacy)["high"]["model"], "legacy")  # no profile installed
+        profile_path.write_bytes(installed)
         self.install_profile(self.profile_text("claude-code"))
         tiers = runner.launch_tiers(self.repo, rcfg)
         self.assertEqual(tiers["high"], {"model": "opus", "effort": "high"})

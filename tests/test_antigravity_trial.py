@@ -105,7 +105,7 @@ class TrialRepoTests(unittest.TestCase):
 
     def test_clean_trial_end_to_end_with_a_fake_agy(self) -> None:
         repo = self.tmp / "clean"
-        trial_repo.build(repo, False, model="my-model-slug")
+        trial_repo.build(repo, False, model="gemini-4-neon-medium")
         self.assertNotIn("values.sort()", self.git(repo, "diff", "--cached"))
         for rel in (".agents/agents/verifystack-verifier.md", ".agents/hooks.json", ".agents/skills"):
             self.assertTrue((repo / rel).exists(), rel)
@@ -140,7 +140,7 @@ class TrialRepoTests(unittest.TestCase):
         self.assertEqual(review.returncode, 0, review.stdout + review.stderr)
         self.assertEqual(run("verdict", "check").returncode, 0)
         argv = json.loads(log.read_text("utf-8"))
-        self.assertEqual(argv[argv.index("--model") + 1], "my-model-slug")
+        self.assertEqual(argv[argv.index("--model") + 1], "gemini-4-neon-medium")  # a slug the kit default maps (v0.7 §6)
         self.assertEqual(argv[argv.index("--effort") + 1], "medium")  # two files exceed verdict.small: the standard tier
         allow = json.loads(argv[argv.index("--settings") + 1])["permissions"]["allow"]
         self.assertIn("command(git)", allow)

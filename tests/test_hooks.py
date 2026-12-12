@@ -40,6 +40,8 @@ def _copy_core(repo: Path) -> None:
         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
     )
     shutil.copytree(KIT_ROOT / "schemas", vs_dir / "schemas")
+    shutil.copytree(KIT_ROOT / "profiles", vs_dir / "profiles")  # the kit defaults (verifier_strength)
+    shutil.copy2(KIT_ROOT / "profiles" / "claude-code.yaml", vs_dir / "profile.yaml")
 
 
 class HookRepoCase(unittest.TestCase):
@@ -156,7 +158,7 @@ class HookRepoCase(unittest.TestCase):
         doc = {
             "schema": "verifystack/findings@1",
             "patch_id": patch,
-            "verifier": {"tool": "fake", "model": "m", "model_family": "fam-v", "tier": "standard"},
+            "verifier": {"tool": "fake", "model": "sonnet", "model_family": "fam-v", "tier": "standard"},
             "coverage": {"paths_reviewed": paths, "categories_checked": CATS},
             "findings": [],
             "summary": "reviewed",
@@ -166,7 +168,7 @@ class HookRepoCase(unittest.TestCase):
         self.ok(
             self.vs(
                 "verdict", "record", "--from", str(src), "--author-tool", "fake", "--author-model", "m",
-                "--author-tier", "standard", "--base", base, env=env,
+                "--author-tier", "standard", "--verifier-effort", "medium", "--base", base, env=env,
             )
         )
         self.ok(self.vs("verdict", "check", "--base", base, env=env))

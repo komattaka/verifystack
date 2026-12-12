@@ -25,7 +25,7 @@ audience: [execution, verifier]
 2. **Brief.** `vs review --prepare [--threat-model FILE]` writes `.verifystack/run/<patch-id>/brief.md`:
    base, head, scope, the `vs diff` command, evidence paths, the required tier. It holds no
    diff text and no author summary. Never add either when you hand it to the verifier.
-3. **Verifier.** Preferred: `vs review --runner --author-tool T --author-model M --author-tier TIER`
+3. **Verifier.** Preferred: `vs review --runner --author-tool T --author-model M --author-tier TIER --author-effort EFFORT`
    launches the headless verifier from `gates.json` `verdict.runner` (examples in `adapters/<tool>/runner.json`)
    in a disposable worktree and records the verdict as `attested_by: vs`, which the `high` tier requires
    ([independent-verifier.md](../../principles/independent-verifier.md)). Otherwise give an in-session
@@ -36,7 +36,8 @@ audience: [execution, verifier]
    paths). It returns one findings JSON document
    ([findings.schema.json](../../schemas/findings.schema.json)). There is no small-change skip:
    a small change gets a cheaper verifier tier, never no verifier.
-4. **Verdict.** For the in-session path, `vs verdict record --from findings.json --author-tool T --author-model M --author-tier TIER`
+4. **Verdict.** For the in-session path, `vs verdict record --from findings.json --author-tool T --author-model M --author-tier TIER --author-effort EFFORT --verifier-effort EFFORT`
+   (pass the effort each side actually ran at; the runner records the effort it launched with)
    validates the findings and writes `.verifystack/verdicts/<patch-id>.json` with
    `attested_by: self`. `vs verdict check` exits 0 only for a valid PASS on the current patch-id.
 5. **Report.** Describe the verification in the final report by the recorded `attested_by`: a
@@ -51,7 +52,8 @@ audience: [execution, verifier]
   excerpt, integer exit) becomes **INCONCLUSIVE** with a `downgrade_reason`, never FAIL.
 - Worst case wins, `FAIL > INCONCLUSIVE > PASS`: a failed Layer 1 or any CONFIRMED finding is FAIL;
   missing or stale Layer 1, an invalid findings document, a wrong patch-id, incomplete coverage
-  (every diff path, all five categories), a verifier below the required tier, or a self-attested
+  (every diff path, all five categories), a verifier below the required tier (by its actual model and effort, not only its tier label: an unknown or missing
+  model/effort is INCONCLUSIVE too), or a self-attested
   verifier at the `high` tier is INCONCLUSIVE. So is an `attested_by: vs` verdict without the
   runner attestation record `vs review --runner` wrote (`run/<patch-id>/runner.json`).
 - Any content change after the verdict makes it stale; a rebase that keeps the patch-id reuses it.

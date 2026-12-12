@@ -26,5 +26,7 @@ Never edit, create or delete files in the repository. You may run read-only comm
 the project's tests, and probe snippets that write nothing, one `python3 -c '...'` command each (no heredoc,
 no compound commands).
 Your result is recorded with `vs verdict record` as `attested_by: self`; an in-session
-check never counts as `attested_by: vs`.
+check never counts as `attested_by: vs`. Tell the caller the exact model and effort you ran
+at: it records them (`--verifier-effort`), and a verdict whose verifier effort is missing or
+unknown is INCONCLUSIVE.
 """

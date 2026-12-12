@@ -859,7 +859,7 @@ def _apply_launch_facts(raw: bytes, rcfg: RunnerConfig, tier: Optional[str], mod
 def write_attestation(
     root: Path, cfg: verdict.VerdictConfig, binding: patchid.Binding, rcfg: RunnerConfig,
     record: Dict[str, Any], result: "Launch", last_bytes: Optional[bytes], findings_sha256: Optional[str],
-    tier: Optional[str], model: Optional[str],
+    tier: Optional[str], model: Optional[str], effort: Optional[str] = None,
 ) -> str:
     """Write ``run/<patch-id>/runner.json`` (plus the committed copy) and return its sha256 (D12).
 
@@ -876,6 +876,7 @@ def write_attestation(
         "model_family": rcfg.model_family,
         "tier": tier,
         "model": model,
+        "effort": effort,  # the effort vs launched with (None: the profile tier names none)
         "exit": record["exit"],
         "status": record["status"],
         "outcome": record["outcome"],
@@ -932,6 +933,13 @@ def run(
         launch_effort = spec.get("effort") if spec else None
         if rcfg.effort_from_slug and launch_model:
             launch_effort = reconcile_effort(launch_model, launch_effort)  # never a conflicting model/effort pair
+        # Record only what vs actually passes to the tool: a profile tier names a model and effort, but the
+        # launched tool uses them only through {model}/{effort} (or an effort carried by the slug).
+        used = {m.group(1) for token in rcfg.argv for m in _PLACEHOLDER.finditer(token)}
+        rec_model = launch_model if spec and "model" in used else None
+        slug_effort = bool(rcfg.effort_from_slug and rec_model and _EFFORT_SUFFIX.search(rec_model))
+        rec_effort = launch_effort if spec and ("effort" in used or slug_effort) else None
+        rec_tier = launch_tier if rec_model else None
         tm_text, tm_sha = review.read_threat_model(cwd, threat_model)
         commit = binding.head if binding.scope == "range" else binding.base_sha
         if not commit:
@@ -1004,7 +1012,7 @@ def run(
     (rdir / "runner.stdout").write_bytes(result.stdout)
     (rdir / "runner.stderr").write_bytes(result.stderr)
     if ext.findings_raw is not None:
-        raw = _apply_launch_facts(ext.findings_raw, rcfg, launch_tier if spec else None, spec.get("model") if spec else None)
+        raw = _apply_launch_facts(ext.findings_raw, rcfg, rec_tier, rec_model)
         stored.write_bytes(raw)
         fdoc = findings.parse(raw, fschema)
     else:
@@ -1025,10 +1033,12 @@ def run(
     try:
         record["attestation_sha256"] = write_attestation(
             root, cfg, binding, rcfg, record, result, last_bytes, fdoc.sha256,
-            launch_tier if spec else None, spec.get("model") if spec else None,
+            rec_tier, rec_model, rec_effort,
         )
         doc, outcome = verdict.build_document(
-            root, binding, cfg, fdoc, author, vschema, runner=record, attested_by="vs", isolation=rcfg.isolation
+            root, binding, cfg, fdoc, author, vschema, runner=record, attested_by="vs", isolation=rcfg.isolation,
+            verifier_effort=rec_effort,  # what vs passed to the tool, never what the verifier says (v0.7 §6)
+            launched={"model": rec_model, "effort": rec_effort},
         )
         problems = jsonschema_lite.validate(doc, vschema)
         if problems:

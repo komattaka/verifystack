@@ -43,15 +43,22 @@ def _add_author(parser: argparse.ArgumentParser, required: bool) -> None:
     parser.add_argument("--author-model", required=required)
     parser.add_argument("--author-tier", required=required, choices=("light", "standard", "high"))
     parser.add_argument("--author-family", default="unknown", help="author model family (for cross_family)")
+    parser.add_argument("--author-effort", default=None,
+                        help="effort the author ran at (low, medium, high, xhigh, max); needed at the high tier (R4)")
 
 
 def _author(args: argparse.Namespace) -> dict:
-    return {
+    author = {
         "tool": args.author_tool,
         "model": args.author_model,
         "model_family": args.author_family,
         "tier": args.author_tier,
     }
+    if args.author_effort is not None:
+        if not args.author_effort.strip():
+            _build_parser().error("--author-effort must not be empty")
+        author["effort"] = args.author_effort.strip()
+    return author
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -92,6 +99,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_rec = vsub.add_parser("record", help="validate findings, compute and write the verdict (attested_by: self)")
     p_rec.add_argument("--from", dest="source", required=True, metavar="FILE|-", help="findings JSON (- = stdin)")
     _add_author(p_rec, required=True)
+    p_rec.add_argument("--verifier-effort", default=None,
+                       help="effort the verifier ran at (low, medium, high, xhigh, max); without it the verdict is INCONCLUSIVE")
     _add_scope(p_rec)
     p_chk = vsub.add_parser("check", help="exit 0 only when a valid PASS exists for the current patch-id")
     chk_scope = p_chk.add_mutually_exclusive_group()
@@ -329,7 +338,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         from verifystack import verdict
 
         if args.verdict_command == "record":
-            return verdict.record(Path.cwd(), args.source, _author(args), staged=args.staged, base=args.base)
+            effort = args.verifier_effort.strip() if args.verifier_effort is not None else None
+            if effort == "":
+                _build_parser().error("--verifier-effort must not be empty")
+            return verdict.record(Path.cwd(), args.source, _author(args), staged=args.staged, base=args.base,
+                                  verifier_effort=effort)
         if args.staged and args.ref:
             _build_parser().error("--ref and --staged are mutually exclusive")
         return verdict.check(Path.cwd(), staged=args.staged, base=args.base, ref=args.ref)

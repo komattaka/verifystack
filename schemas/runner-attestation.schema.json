@@ -20,6 +20,7 @@
     "model_family": {"type": ["string", "null"], "minLength": 1},
     "tier": {"enum": ["light", "standard", "high", null]},
     "model": {"type": ["string", "null"], "minLength": 1},
+    "effort": {"type": ["string", "null"], "minLength": 1},
     "exit": {"type": ["integer", "null"]},
     "status": {"type": ["string", "null"]},
     "outcome": {"enum": ["ok", "recovered", "refused", "denied", "error", "unparseable"]},

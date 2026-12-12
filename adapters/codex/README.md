@@ -69,13 +69,13 @@ Windows: use `py -3` for `python3`.
 python3 adapters/codex/trial_repo.py /tmp/vs-codex-clean
 cd /tmp/vs-codex-clean
 python3 .verifystack/scripts/vs.py gate --full
-python3 .verifystack/scripts/vs.py review --runner --author-tool claude-code --author-model sonnet --author-tier standard
+python3 .verifystack/scripts/vs.py review --runner --author-tool claude-code --author-model sonnet --author-tier standard --author-effort medium
 python3 .verifystack/scripts/vs.py verdict check          # a clean fix should end PASS (exit 0)
 
 python3 adapters/codex/trial_repo.py /tmp/vs-codex-seeded --seeded-defect   # from the kit checkout
 cd /tmp/vs-codex-seeded
 python3 .verifystack/scripts/vs.py gate --full
-python3 .verifystack/scripts/vs.py review --runner --author-tool claude-code --author-model sonnet --author-tier standard
+python3 .verifystack/scripts/vs.py review --runner --author-tool claude-code --author-model sonnet --author-tier standard --author-effort medium
 python3 .verifystack/scripts/vs.py verdict check          # FAIL (exit 1) with a CONFIRMED finding and its repro
 ```
 

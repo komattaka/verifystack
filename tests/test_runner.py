@@ -150,8 +150,8 @@ class RunnerRepoCase(RepoCase):
                   enforce_at: Optional[str] = None, storage: Optional[str] = None,
                   model_family: Optional[str] = "fam-v", isolation: Optional[str] = None) -> None:
         cfg: Dict[str, Any] = {
-            "tool": "fake",
-            "argv": ["python", str(self.fake), mode] + (extra_argv or []) + ["--model={model}"],
+            "tool": "claude-code",  # the installed profile is claude-code: the strength map must describe the tool
+            "argv": ["python", str(self.fake), mode] + (extra_argv or []) + ["--model={model}", "--effort={effort}"],
             "extract": extract,
             "stdin": stdin,
             "timeout_seconds": timeout,
@@ -160,10 +160,8 @@ class RunnerRepoCase(RepoCase):
             cfg["model_family"] = model_family
         if isolation is not None:
             cfg["isolation"] = isolation
-        if tiers:
-            cfg["tiers"] = {t: {"model": f"fake-{t}", "effort": "low"} for t in ("light", "standard", "high")}
-        else:
-            cfg["argv"] = cfg["argv"][:-1]
+        if not tiers:  # the installed kit default profile still supplies the launch tiers (and the strength map)
+            cfg["argv"] = cfg["argv"][:-2]  # ... but the tool is passed neither {model} nor {effort}
         gates: Dict[str, Any] = {"quality_gate_commands": [], "verdict": {"runner": cfg}}
         if enforce_at:
             gates["verdict"]["enforce_at"] = enforce_at
@@ -193,8 +191,9 @@ class RunnerAcceptanceTests(RunnerRepoCase):
         self.assertEqual(doc["verifier"]["attested_by"], "vs")
         self.assertEqual(doc["verifier"]["context"], "fresh")
         # launch facts replace the verifier's self-claims
-        self.assertEqual(doc["verifier"]["tool"], "fake")
-        self.assertEqual(doc["verifier"]["model"], f"fake-{doc['required_tier']}")
+        self.assertEqual(doc["verifier"]["tool"], "claude-code")
+        self.assertEqual(doc["verifier"]["model"], {"light": "haiku", "standard": "sonnet", "high": "opus"}[doc["required_tier"]])
+        self.assertEqual(doc["verifier"]["effort"], {"light": "low", "standard": "medium", "high": "high"}[doc["required_tier"]])
         self.assertEqual(doc["verifier"]["tier"], doc["required_tier"])
         self.assertEqual(doc["verifier"]["model_family"], "fam-v")
         self.assertEqual(doc["runner"]["outcome"], "ok")

@@ -10,6 +10,28 @@ tiers:  # ordered low -> high; names fixed by the kit
   standard: {model: default, effort: medium}
   high: {model: default, effort: high}
 
+# Verifier strength (design v0.7 §6). `vs verdict check` maps the verifier's actual model/effort
+# through verifier_strength to a tier rank (light < standard < high) and refuses a verifier below
+# the required tier; at the `high` tier it also refuses one below the author on model_order and
+# effort_order (R4). A model/effort that is not listed is unknown (INCONCLUSIVE, never a pass).
+# Other families are listed so a cross-family verifier (R5) can be compared. A repository's
+# .verifystack/profile.yaml may only lower a rank here: adding an entry or raising a rank is a
+# verifier change (trace-eval Mode B and a decision) and `vs verdict check` refuses it.
+model_order: default
+effort_order: low < medium < high < xhigh < max
+verifier_strength:
+  default: {low: light, medium: standard, high: high}
+  # other families' tier models (R5)
+  haiku: {low: light}
+  sonnet: {medium: standard}
+  opus: {high: high}
+  gpt-6-luna: {low: light}
+  gpt-6.2-sol: {medium: standard}
+  gpt-6.2-astra: {high: high}
+  gemini-4-hydrogen-low: {low: light}
+  gemini-4-neon-medium: {medium: standard}
+  gemini-4-neon-high: {high: high}
+
 roles:
   reasoning:
     tier: high

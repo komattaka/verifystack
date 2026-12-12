@@ -50,7 +50,22 @@
         "tool": {"type": "string", "minLength": 1},
         "model": {"type": "string", "minLength": 1},
         "model_family": {"type": "string", "minLength": 1},
-        "tier": {"enum": ["light", "standard", "high"]}
+        "tier": {"enum": ["light", "standard", "high"]},
+        "effort": {"type": "string", "minLength": 1}
+      }
+    },
+    "earlier_authors": {
+      "description": "Author model/effort of each earlier failed round on the branch (R4 at high compares with the strongest); null = unknown.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["model", "effort", "model_family"],
+        "properties": {
+          "model": {"type": ["string", "null"]},
+          "effort": {"type": ["string", "null"]},
+          "model_family": {"type": ["string", "null"]}
+        }
       }
     },
     "verifier": {
@@ -62,6 +77,7 @@
         "model": {"type": ["string", "null"]},
         "model_family": {"type": ["string", "null"]},
         "tier": {"enum": ["light", "standard", "high", null]},
+        "effort": {"type": ["string", "null"]},
         "context": {"enum": ["fresh", "unattested"]},
         "isolation": {"type": "string", "minLength": 1},
         "attested_by": {"enum": ["vs", "self"]}

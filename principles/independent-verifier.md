@@ -29,9 +29,25 @@ verdict; the verifier only emits findings, and its independence is checked where
   ignored files, or using the network.
 - **R4 No skip.** A small change gets a cheaper verifier tier, never no verifier. At the
   `high` tier the verifier must be at least the author tier and `attested_by: vs`.
+- **Strength is the actual model and effort, not the label.** `vs verdict check` maps the
+  verifier's recorded model and effort through the kit default profile's `verifier_strength`
+  (any family) and requires a rank at or above the required tier. At `high` it also requires
+  the verifier to be at least the author's model and effort on the profile's `model_order` and
+  `effort_order` (so an author at maximum effort is not reviewed by a lower effort of the same
+  model). Record the effort: `--author-effort`, `--verifier-effort` (the runner records the one
+  it launched with). A model or effort that is missing or not in the map is INCONCLUSIVE, never
+  a pass. A repository profile may only lower a rank: adding an entry or raising a rank is a
+  verifier change (`trace-eval` Mode B and a decision) and is refused.
 - **R5 Cross-family when required.** With `cross_family: true`, the verifier's model family
   must differ from the author's. For `attested_by: vs` it is the runner config's declared
   `model_family`, never the verifier's own claim; without one the result is INCONCLUSIVE.
+- **Known limits of the strength check.** The author's model and effort (`--author-model`,
+  `--author-effort`) are self-reported, so R4 at `high` compares against what the author claims.
+  A self-attested light or standard verifier's model and effort (`--verifier-effort`) are
+  self-reported too; only an `attested_by: vs` run uses the model and effort vs passed to the
+  tool, and only those its runner argv passes (`{model}`, `{effort}`). The kit default
+  profile is trusted only while its sha256 equals the one compiled into the core: reinstall
+  the kit if `vs verdict check` reports a mismatch.
 - **Threat model.** The author agent is honest but careless: printed remedies and shortcuts
   must never yield PASS for unreviewed code. A malicious local user with full repository
   access is out of scope; the records are tamper-evidence, not signatures.

@@ -97,7 +97,7 @@ def main(argv: List[str] | None = None) -> int:
     print("next, from that directory:")
     print(f"  {py} .verifystack/scripts/vs.py gate --full")
     print(f"  {py} .verifystack/scripts/vs.py review --runner --author-tool claude-code "
-          "--author-model <the model you used> --author-tier standard")
+          "--author-model <the model you used> --author-tier standard --author-effort <its effort>")
     print(f"  {py} .verifystack/scripts/vs.py verdict check")
     return 0
 

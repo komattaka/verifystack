@@ -350,6 +350,8 @@ class RepoCase(unittest.TestCase):
         self.git("init", "-q", "-b", "main")
         self.write("docs/decisions/decision-ledger.md", (KIT_ROOT / "templates" / "decision-ledger.md").read_bytes())
         self.write(".verifystack/gates.json", b'{"quality_gate_commands": []}\n')
+        # the kit default profile, as the installer copies it: `vs verdict check` maps the verifier through it
+        self.write(".verifystack/profile.yaml", (KIT_ROOT / "profiles" / "claude-code.yaml").read_bytes())
         self.write("src/other.py", b"x = 1\n")
         self.write("src/gone.py", b"a = 1\nb = 2\nc = 3\n")
         self.commit("base")
@@ -397,7 +399,7 @@ class RepoCase(unittest.TestCase):
         doc = {
             "schema": "verifystack/findings@1",
             "patch_id": patch or self.patch_id(),
-            "verifier": {"tool": "fake", "model": "m", "model_family": "fam-v", "tier": "standard"},
+            "verifier": {"tool": "fake", "model": "sonnet", "model_family": "fam-v", "tier": "standard"},
             "coverage": {"paths_reviewed": paths if paths is not None else ["src/rate.py"],
                          "categories_checked": list(CATS)},
             "findings": items or [],
@@ -411,7 +413,8 @@ class RepoCase(unittest.TestCase):
     def record(self, source: Path, *scope: str) -> subprocess.CompletedProcess:
         return self.vs(
             "verdict", "record", "--from", str(source), "--author-tool", "fake", "--author-model", "m",
-            "--author-tier", "standard", *(scope or ("--base", "main")),
+            "--author-tier", "standard", "--author-effort", "medium", "--verifier-effort", "medium",
+            *(scope or ("--base", "main")),
         )
 
     def check(self, *scope: str) -> subprocess.CompletedProcess:
@@ -506,7 +509,7 @@ class RecordAndCheckTests(RepoCase):
         self.gate()
         raw = self.findings_file().read_bytes()
         proc = self.vs("verdict", "record", "--from", "-", "--author-tool", "t", "--author-model", "m",
-                       "--author-tier", "standard", "--base", "main", stdin=raw)
+                       "--author-tier", "standard", "--verifier-effort", "medium", "--base", "main", stdin=raw)
         self.assertEqual(proc.returncode, 0, self.out_text(proc))
 
     def test_verifier_reviewed_another_patch_id(self) -> None:
@@ -676,7 +679,8 @@ class PrepareAndInstallTests(RepoCase):
         paths = sorted(self.git("diff", "--name-only", "main", "HEAD").splitlines())
         proc = subprocess.run(
             [sys.executable, str(installed), "verdict", "record", "--from", str(self.findings_file(paths=paths)),
-             "--author-tool", "t", "--author-model", "m", "--author-tier", "standard", "--base", "main"],
+             "--author-tool", "t", "--author-model", "m", "--author-tier", "standard", "--verifier-effort", "medium",
+             "--base", "main"],
             cwd=str(self.repo), env=self.env, capture_output=True,
         )
         # The install touches hub files (AGENTS.md), so the required tier is standard: PASS with a standard verifier.

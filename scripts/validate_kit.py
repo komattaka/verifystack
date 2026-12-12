@@ -102,8 +102,55 @@ def _profile_structure_errors(kit_root: Path, pf: Path, text: str) -> list[str]:
     errors = [f"Profile {rel}: {problem}" for problem in profiles.validate(data)]
     if isinstance(data, dict) and data.get("harness") != pf.stem:
         errors.append(f"Profile {rel}: harness {data.get('harness')!r} must equal the file name {pf.stem!r}")
+    errors.extend(f"Profile {rel}: {problem}" for problem in _strength_kit_errors(data, profiles))
     if pf.stem == "codex" and BLANKET_DELEGATION.search(text):
         errors.append(f"Profile {rel} carries a blanket delegation instruction (D8)")
+    return errors
+
+
+def _strength_kit_errors(data: object, profiles: object) -> list[str]:
+    """A kit default profile must carry the v0.7 §6 verifier-strength data, consistent with its tiers."""
+    if not isinstance(data, dict) or profiles.validate(data):
+        return []  # structural problems are reported by the caller
+    errors = [f"{key} is required in a kit default profile (v0.7 §6)"
+              for key in ("model_order", "effort_order", "verifier_strength") if key not in data]
+    if errors:
+        return errors
+    table = {profiles.norm(m): {profiles.norm(e): r for e, r in row.items()} for m, row in data["verifier_strength"].items()}
+    for tier, spec in data["tiers"].items():
+        model, effort = profiles.norm(spec["model"]), profiles.norm(spec.get("effort", ""))
+        rank = table.get(model, {}).get(effort)
+        if rank is None:
+            errors.append(f"tiers.{tier} ({spec['model']}/{spec.get('effort')}) is not in verifier_strength")
+        elif profiles.TIER_RANK[rank] < profiles.TIER_RANK[tier]:
+            errors.append(f"tiers.{tier} ({spec['model']}/{spec.get('effort')}) is ranked {rank} in verifier_strength, below {tier}")
+    return errors
+
+
+def check_profile_hashes(kit_root: Path) -> list[str]:
+    """``scripts/verifystack/profile_hashes.py`` must hold the sha256 of every shipped profile (v0.7 §6)."""
+    import runpy
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from verifystack import profiles
+
+    table_file = kit_root / "scripts" / "verifystack" / "profile_hashes.py"
+    if not table_file.is_file():
+        return ["scripts/verifystack/profile_hashes.py is missing"]
+    recorded = runpy.run_path(str(table_file)).get("PROFILE_SHA256")
+    if not isinstance(recorded, dict):
+        return ["scripts/verifystack/profile_hashes.py must define PROFILE_SHA256 as a dict"]
+    errors: list[str] = []
+    seen = set()
+    for pf in sorted((kit_root / "profiles").glob("*.yaml")):
+        seen.add(pf.stem)
+        digest = profiles.profile_digest(pf.read_bytes())
+        if recorded.get(pf.stem) != digest:
+            errors.append(
+                f"profile_hashes.py does not match profiles/{pf.name}: set \"{pf.stem}\": \"{digest}\" "
+                "(the core refuses an installed kit default whose hash differs)"
+            )
+    errors.extend(f"profile_hashes.py lists {name!r} but profiles/{name}.yaml does not exist" for name in sorted(set(recorded) - seen))
     return errors
 
 
@@ -356,6 +403,7 @@ def validate_kit(kit_root: Path) -> tuple[bool, list[str]]:
     errors.extend(check_router_budget(kit_root))
     errors.extend(check_markdown_links(kit_root))
     errors.extend(check_profiles(kit_root))
+    errors.extend(check_profile_hashes(kit_root))
     errors.extend(check_native_orchestration(kit_root))
     errors.extend(check_no_hardcoded_models(kit_root))
     errors.extend(check_frontmatter_schemas(kit_root))

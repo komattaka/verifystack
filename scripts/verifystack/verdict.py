@@ -24,7 +24,7 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from . import KIT_VERSION, findings, jsonschema_lite, ladder, patchid, profiles
 
@@ -138,6 +138,158 @@ def cross_family_required(repo_root: Path) -> bool:
     except profiles.ProfileError as exc:
         raise ConfigError(exc.message, exc.hint) from exc
     return profile.cross_family if profile is not None else False
+
+
+def _family(doc: Dict[str, Any], who: str) -> str:
+    """Model family of the author or verifier; a launched verifier's comes from the runner config (D15)."""
+    side = doc.get(who) or {}
+    runner_rec = doc.get("runner") if isinstance(doc.get("runner"), dict) else {}
+    declared = runner_rec.get("model_family") if who == "verifier" and side.get("attested_by") == "vs" else None
+    return str(declared or side.get("model_family") or "").strip().lower()
+
+
+def strength_problems(
+    repo_root: Path, doc: Dict[str, Any], launched: Optional[Dict[str, Optional[str]]] = None
+) -> List[str]:
+    """Why the verifier's actual model and effort are too weak, or unknown (design v0.7 §6, empty: fine).
+
+    The tier labels in a verdict are self-reported. This maps the verifier's (model, effort) through the
+    kit default profile's ``verifier_strength`` to a tier rank and requires it at or above
+    ``required_tier``; at ``high`` the verifier must also not be lower than the strongest author of any
+    round (this one and the earlier failed rounds on the branch) on ``model_order`` and ``effort_order``
+    (R4, scope unchanged). Anything unknown, missing or not in the map is a problem (INCONCLUSIVE), never a
+    pass. A repository profile may only lower ranks: an added entry or a raised rank is refused (it is a
+    verifier change: trace-eval Mode B and a decision), and the kit default itself must be the shipped one.
+
+    For an ``attested_by: vs`` verdict the verifier's model and effort are the ones vs passed to the tool
+    (``launched``, from the runner attestation), never the verifier's own claim; a launch that did not pass
+    one (no ``{model}``/``{effort}`` in the runner argv) leaves it unknown.
+    """
+    try:
+        repo_profile = profiles.load(repo_root)
+    except profiles.ProfileError as exc:
+        raise ConfigError(exc.message, exc.hint) from exc
+    if repo_profile is None:
+        return [
+            "verifier strength cannot be checked: no installed profile (.verifystack/profile.yaml) to map the "
+            "verifier model/effort through; install one with the kit installer"
+        ]
+    try:
+        kit = profiles.load_kit_default(repo_profile.harness)
+    except profiles.ProfileError as exc:
+        return [f"verifier strength cannot be checked: {exc.message}"]
+    if not kit.verifier_strength or not kit.model_order or not kit.effort_order:
+        return [f"verifier strength cannot be checked: the kit default profile {kit.harness} has no verifier_strength/model_order/effort_order"]
+    refused = profiles.override_problems(repo_profile, kit)
+    if refused:
+        return refused
+    table = profiles.effective_strength(repo_profile, kit)
+
+    verifier, author = dict(doc.get("verifier") or {}), doc.get("author") or {}
+    required = doc.get("required_tier")
+    if required not in profiles.TIER_RANK:
+        return [f"verifier strength cannot be checked: required tier {required!r} is unknown"]
+    attested = verifier.get("attested_by") == "vs"
+    problems: List[str] = []
+    if attested:
+        runner_rec = doc.get("runner") if isinstance(doc.get("runner"), dict) else {}
+        if runner_rec.get("tool") != repo_profile.harness:  # the profile's map must describe the tool that ran
+            problems.append(
+                f"the installed profile is for harness {repo_profile.harness!r} but the verifier was launched by runner "
+                f"tool {runner_rec.get('tool')!r}: its strength map does not describe that tool; install the matching profile"
+            )
+        verifier["model"], verifier["effort"] = (launched or {}).get("model"), (launched or {}).get("effort")
+
+    def rank_of(side: Dict[str, Any], who: str, flag: str) -> Tuple[Optional[str], List[str]]:
+        model, effort = side.get("model"), side.get("effort")
+        fix = (
+            "add {model}/{effort} to the runner argv in gates.json so vs passes them (the verifier's own claim is not used)"
+            if who == "verifier" and attested
+            else f"pass {flag} with the effort it actually ran at"
+        )
+        if not isinstance(model, str) or not model.strip():
+            return None, [f"{who} model is missing or was not passed to the tool by the runner: it cannot be mapped to a strength rank; {fix}"]
+        if not isinstance(effort, str) or not effort.strip():
+            return None, [
+                f"{who} effort is missing (model {model}): it cannot be mapped to a strength rank; {fix}"
+                + (" (a verdict recorded before v0.7 carries none: re-run the review)" if who == "verifier" and not attested else "")
+            ]
+        rank = table.get(profiles.norm(model), {}).get(profiles.norm(effort))
+        if rank is None:
+            return None, [
+                f"{who} {model}/{effort} is not in verifier_strength of the {kit.harness} kit default profile: it is "
+                f"unknown, not weak or strong; {fix}, or add a kit-default mapping"
+            ]
+        return rank, []
+
+    v_rank, v_problems = rank_of(verifier, "verifier", "--verifier-effort")
+    problems.extend(v_problems)
+    vm, ve = verifier.get("model"), verifier.get("effort")
+    if v_rank is not None and profiles.TIER_RANK[v_rank] < profiles.TIER_RANK[required]:
+        problems.append(f"verifier {vm}/{ve} is strength {v_rank}, below the required tier {required}")
+    if required == "high" and v_rank is not None:  # R4: not weaker than the strongest author of any round
+        authors: List[Tuple[str, Dict[str, Any]]] = [("author", author)]
+        earlier = doc.get("earlier_authors")
+        if not isinstance(earlier, list):
+            problems.append(
+                "required tier high: the earlier rounds' authors are not recorded in this verdict (recorded before v0.7?): "
+                "re-run the review"
+            )
+        else:
+            authors += [(f"round {i + 1} author", a if isinstance(a, dict) else {}) for i, a in enumerate(earlier)]
+        for who, side in authors:
+            a_rank, a_problems = rank_of(side, who, "--author-effort")
+            problems.extend(a_problems)
+            if a_problems:
+                continue
+            am, ae = side.get("model"), side.get("effort")
+            ordered = profiles.at_least(kit, vm, ve, am, ae)
+            if ordered is True:
+                continue
+            if ordered is False:
+                problems.append(
+                    f"required tier high: verifier {vm}/{ve} is below the {who} {am}/{ae} on the profile's model/effort order"
+                )
+                continue
+            vf, af = _family(doc, "verifier"), str(side.get("model_family") or author.get("model_family") or "").strip().lower()
+            if vf and af and "unknown" not in (vf, af) and vf != af:  # cross-family: ranks, and effort on the shared order
+                if profiles.TIER_RANK[v_rank] < profiles.TIER_RANK[a_rank or "light"]:
+                    problems.append(f"required tier high: verifier {vm}/{ve} ({v_rank}) is weaker than the {who} {am}/{ae} ({a_rank})")
+                effort_ok = profiles.effort_at_least(kit, ve, ae)
+                if effort_ok is False:
+                    problems.append(f"required tier high: verifier effort {ve} is below the {who} effort {ae} (verifier {vm}, author {am})")
+                elif effort_ok is None:
+                    problems.append(f"required tier high: cannot order efforts {ve} and {ae} on the {kit.harness} effort_order")
+            else:
+                problems.append(
+                    f"required tier high: cannot order {who} {am}/{ae} against verifier {vm}/{ve} on the "
+                    f"{kit.harness} model_order/effort_order (same or unknown family): add the model to the kit default order"
+                )
+    return problems
+
+
+def earlier_authors(repo_root: Path, branch: Optional[str], patch_id: str) -> List[Dict[str, Optional[str]]]:
+    """Model and effort of the author of each earlier failed round on the branch (since the last PASS).
+
+    Recorded in the verdict so R4 at ``high`` compares against the strongest author of any round. A verdict
+    file that cannot be read, so whose round cannot be established, becomes an unknown entry (INCONCLUSIVE
+    at ``high``), never a skipped one.
+    """
+    rounds = [d for d in ladder.since_last_pass(ladder.history(repo_root, branch, patch_id)) if d.get("verdict") == "FAIL"]
+    out: List[Dict[str, Optional[str]]] = []
+    for d in rounds:
+        a = d.get("author") or {}
+        out.append({"model": a.get("model"), "effort": a.get("effort"), "model_family": a.get("model_family")})
+    vdir = Path(repo_root) / VERDICTS_DIR
+    schema = findings.load_schema(findings.VERDICT_SCHEMA_FILE)
+    if vdir.is_dir():
+        for path in sorted(vdir.glob("*.json")):
+            if path.stem == patch_id or path.name.endswith(".runner.json"):  # this verdict; attestation copies
+                continue
+            _, other = _read_json(path)
+            if not isinstance(other, dict) or jsonschema_lite.validate(other, schema):
+                out.append({"model": None, "effort": None, "model_family": None})  # unreadable: round unknown
+    return out
 
 
 # --------------------------------------------------------------------------- git reads
@@ -371,7 +523,9 @@ def _layer1_consistent(layer1: Dict[str, Any]) -> bool:
     return bool(layer1.get("passed")) == all(parts)
 
 
-def compute(doc: Dict[str, Any], gates_sha256: Optional[str], citer: Citer) -> Outcome:
+def compute(
+    doc: Dict[str, Any], gates_sha256: Optional[str], citer: Citer, strength: Sequence[str] = ()
+) -> Outcome:
     """Evaluate the §3.1 gate table over a verdict document's inputs. Worst wins."""
     reasons: List[Tuple[str, str]] = []
     warnings: List[str] = []
@@ -464,6 +618,8 @@ def compute(doc: Dict[str, Any], gates_sha256: Optional[str], citer: Citer) -> O
                 af = str(author.get("model_family") or "").strip().lower()
                 if not vf or not af or vf == "unknown" or af == "unknown" or vf == af:
                     add("INCONCLUSIVE", f"cross_family required: verifier family {vf or '?'} vs author family {af or '?'}")
+        for problem in strength:  # v0.7 §6: the actual model/effort, not only the labels
+            add("INCONCLUSIVE", problem)
         if rt == "high":  # D5
             if TIER_RANK.get(vt, -1) < TIER_RANK.get(at, len(TIERS)):
                 add("INCONCLUSIVE", f"required tier high: verifier tier {vt} is below the author tier {at}")
@@ -590,6 +746,8 @@ def build_document(
     runner: Optional[Dict[str, Any]] = None,
     attested_by: str = "self",
     isolation: str = "worktree",
+    verifier_effort: Optional[str] = None,
+    launched: Optional[Dict[str, Optional[str]]] = None,
 ) -> Tuple[Dict[str, Any], Outcome]:
     """Assemble and compute a verdict document (shared by `vs verdict record` and S5's runner)."""
     stats = diff_stats(repo_root, binding)
@@ -611,11 +769,13 @@ def build_document(
         "required_tier_reasons": tier_reasons,
         "cross_family_required": cross_family_required(repo_root),
         "author": dict(author),
+        "earlier_authors": earlier_authors(repo_root, branch, binding.patch_id),
         "verifier": {
             "tool": ver.get("tool"),
             "model": ver.get("model"),
             "model_family": ver.get("model_family"),
             "tier": ver.get("tier"),
+            "effort": verifier_effort,
             "context": "fresh" if attested_by == "vs" else "unattested",
             "isolation": isolation if attested_by == "vs" else "none",
             "attested_by": attested_by,
@@ -632,7 +792,7 @@ def build_document(
         "created_at": _now(),
     }
     citer = Citations(repo_root, binding, stats.paths, cfg)
-    outcome = compute(doc, cfg.gates_sha256, citer)
+    outcome = compute(doc, cfg.gates_sha256, citer, strength_problems(repo_root, doc, launched))
     doc["findings"] = outcome.findings
     doc["verdict"] = outcome.verdict
     doc["verdict_reasons"] = outcome.reasons
@@ -665,6 +825,7 @@ def record(
     author: Dict[str, str],
     staged: bool = False,
     base: Optional[str] = None,
+    verifier_effort: Optional[str] = None,
 ) -> int:
     """`vs verdict record`: validate the findings, compute and write the verdict (attested_by self)."""
     try:
@@ -679,7 +840,7 @@ def record(
             stored = run_dir(root, binding.patch_id) / "findings.json"
             stored.parent.mkdir(parents=True, exist_ok=True)
             stored.write_bytes(raw)
-        doc, outcome = build_document(root, binding, cfg, fdoc, author, vschema)
+        doc, outcome = build_document(root, binding, cfg, fdoc, author, vschema, verifier_effort=verifier_effort)
         problems = jsonschema_lite.validate(doc, vschema)
         if problems:  # a core defect, never a pass
             raise ConfigError("internal error: the computed verdict is schema-invalid: " + "; ".join(problems[:3]))
@@ -761,6 +922,11 @@ def attestation_problems(repo_root: Path, doc: Dict[str, Any], cfg: VerdictConfi
     for key in ATTESTED_RUNNER_FIELDS:
         if not jsonschema_lite.json_equal(rec.get(key), runner_rec.get(key)):
             problems.append(f"runner attestation {rel}: {key} differs from the verdict's runner record")
+    for key in ("model", "tier"):  # what vs launched; the verdict's verifier facts must be those (v0.7 §6)
+        if rec.get(key) is not None and rec[key] != doc["verifier"].get(key):
+            problems.append(f"runner attestation {rel}: {key} differs from the verdict's verifier record")
+    if rec.get("effort") != doc["verifier"].get("effort"):  # an effort the runner did not launch with is never trusted
+        problems.append(f"runner attestation {rel}: effort differs from the verdict's verifier record")
     if rec["findings_sha256"] != doc["findings_document"]["sha256"]:
         problems.append(f"runner attestation {rel}: findings_sha256 differs from the verdict's findings document")
     if not committed:
@@ -770,6 +936,29 @@ def attestation_problems(repo_root: Path, doc: Dict[str, Any], cfg: VerdictConfi
         if rec["findings_sha256"] is not None and not (rdir / "findings.json").is_file():
             problems.append("runner attestation: .verifystack/run/<patch-id>/findings.json is missing")
     return problems
+
+
+def attestation_launched(repo_root: Path, doc: Dict[str, Any], cfg: VerdictConfig) -> Dict[str, Optional[str]]:
+    """The model and effort vs passed to the tool, from the digest-bound runner attestation ({} if unavailable).
+
+    ``attestation_problems`` reports a missing or edited record; here an unusable one just yields nothing
+    known, so the strength check cannot pass on it.
+    """
+    runner_rec = doc.get("runner")
+    digest = runner_rec.get("attestation_sha256") if isinstance(runner_rec, dict) else None
+    if not digest:
+        return {}
+    path = attestation_path(repo_root, doc["patch_id"], cfg.storage == "committed")
+    try:
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != digest:
+            return {}
+        rec = json.loads(raw.decode("utf-8-sig"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(rec, dict):
+        return {}
+    return {"model": rec.get("model"), "effort": rec.get("effort")}
 
 
 def verify(repo_root: Path, binding: patchid.Binding) -> CheckResult:
@@ -861,7 +1050,9 @@ def verify(repo_root: Path, binding: patchid.Binding) -> CheckResult:
         problems.extend(attestation_problems(repo_root, doc, cfg))
 
     citer = Citations(repo_root, binding, stats.paths, cfg)
-    outcome = compute(doc, cfg.gates_sha256, citer)
+    launched = attestation_launched(repo_root, doc, cfg) if doc["verifier"]["attested_by"] == "vs" else None
+    strength = strength_problems(repo_root, doc, launched)
+    outcome = compute(doc, cfg.gates_sha256, citer, strength)
     recomputed_findings = [(f["id"], f["final"], f["downgrade_reason"]) for f in outcome.findings]
     stored_findings = [(f["id"], f["final"], f["downgrade_reason"]) for f in doc["findings"]]
     if (
@@ -870,7 +1061,8 @@ def verify(repo_root: Path, binding: patchid.Binding) -> CheckResult:
         or outcome.warnings != doc["warnings"]
         or recomputed_findings != stored_findings
     ):
-        detail = "; ".join(outcome.reasons[:3])
+        shown = list(strength[:2])
+        detail = "; ".join(shown + [r for r in outcome.reasons if r not in strength][: 3 - len(shown)])
         problems.append(
             f"recomputed verdict {outcome.verdict} does not match the stored {doc['verdict']}"
             + (f" ({detail})" if detail else "")
@@ -909,7 +1101,8 @@ def check(
             print(f"  - {p}")
         print(
             "  next: vs gate --full, then vs review --runner --author-tool T --author-model M --author-tier TIER "
-            "(attested_by vs), or vs review --prepare + an in-session verifier + vs verdict record (attested_by self)"
+            "--author-effort EFFORT (attested_by vs), or vs review --prepare + an in-session verifier + vs verdict record "
+            "--verifier-effort EFFORT (attested_by self)"
         )
     else:
         print(f"verdict: INCONCLUSIVE -- the recorded verdict for patch-id {result.patch_id} is {result.verdict}, not PASS")

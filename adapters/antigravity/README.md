@@ -105,13 +105,13 @@ use `py -3` for `python3`. Recreate both trial repos (use a fresh path each time
 python3 adapters/antigravity/trial_repo.py ~/vs-agy-trial
 cd ~/vs-agy-trial
 python3 .verifystack/scripts/vs.py gate --full; echo "gate exit=$?"
-python3 .verifystack/scripts/vs.py review --runner --author-tool antigravity --author-model gemini-4-neon-high --author-tier standard; echo "review exit=$?"
+python3 .verifystack/scripts/vs.py review --runner --author-tool antigravity --author-model gemini-4-neon-high --author-tier standard --author-effort high; echo "review exit=$?"
 
 # a seeded real defect (the fix sorts the caller's list in place)
 python3 adapters/antigravity/trial_repo.py ~/vs-agy-trial-seeded --seeded-defect
 cd ~/vs-agy-trial-seeded
 python3 .verifystack/scripts/vs.py gate --full; echo "gate exit=$?"
-python3 .verifystack/scripts/vs.py review --runner --author-tool antigravity --author-model gemini-4-neon-high --author-tier standard; echo "review exit=$?"
+python3 .verifystack/scripts/vs.py review --runner --author-tool antigravity --author-model gemini-4-neon-high --author-tier standard --author-effort high; echo "review exit=$?"
 ```
 
 Paste back, per repo: the printed output and the `exit=` lines, the files under

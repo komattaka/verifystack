@@ -163,6 +163,41 @@ class RunnerAttestationTests(RunnerRepoCase):
         self.assertEqual(rec["model_family"], "fam-v")
         self.assertEqual(self.check().returncode, 0)
 
+    def test_the_runner_records_the_launched_effort_and_an_edited_one_is_caught(self) -> None:
+        doc = self.attested()
+        launched = {"light": "low", "standard": "medium", "high": "high"}[doc["required_tier"]]
+        self.assertEqual(doc["verifier"]["effort"], launched)  # from the profile tier, never from the verifier
+        att = self.repo / ".verifystack" / "run" / doc["patch_id"] / "runner.json"
+        self.assertEqual(json.loads(att.read_text(encoding="utf-8"))["effort"], launched)
+        path = self.repo / ".verifystack" / "verdicts" / f"{doc['patch_id']}.json"
+        for key, value in (("effort", "max"), ("model", "opus")):
+            with self.subTest(key):
+                forged = json.loads(json.dumps(doc))
+                forged["verifier"][key] = value  # a stronger verifier than the one vs launched
+                path.write_text(json.dumps(forged), encoding="utf-8")
+                chk = self.check()
+                self.assertEqual(chk.returncode, 2, self.out_text(chk))
+                self.assertIn(f"{key} differs from the verdict's verifier record", self.out_text(chk))
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        self.assertEqual(self.check().returncode, 0)
+
+    def test_effort_and_model_are_recorded_only_when_the_argv_passes_them(self) -> None:
+        for extra, model, effort in ((None, None, None), (["--model={model}"], "sonnet", None)):
+            with self.subTest(extra=extra):
+                self.configure("ok", tiers=False, extra_argv=extra)  # argv without {effort} (and without {model})
+                self.gate()
+                proc = self.runner()
+                self.assertEqual(proc.returncode, 2, self.out_text(proc))
+                doc = self.verdict_doc()
+                rec = json.loads((self.repo / ".verifystack" / "run" / doc["patch_id"] / "runner.json").read_text("utf-8"))
+                self.assertIsNone(doc["verifier"]["effort"])  # the profile tier names one; vs never passed it
+                self.assertIsNone(rec["effort"])
+                self.assertEqual(rec["model"], model)
+                text = " ".join(doc["verdict_reasons"])
+                self.assertIn("was not passed" if model is None else "verifier effort is missing", text)
+                self.assertIn("runner argv", text)
+                self.assertEqual(self.check().returncode, 2)
+
     def test_missing_or_edited_record_is_inconclusive(self) -> None:
         doc = self.attested()
         att = self.repo / ".verifystack" / "run" / doc["patch_id"] / "runner.json"
@@ -303,7 +338,7 @@ class CrossFamilyAttestedTests(RunnerRepoCase):
 
     def run_cross_family(self, family: Any) -> subprocess.CompletedProcess:
         self.install_cross_family_profile()
-        self.configure("ok", tiers=False, model_family=family)
+        self.configure("ok", model_family=family)
         self.gate()
         return self.vs("review", "--runner", "--author-tool", "author", "--author-model", "m",
                        "--author-tier", "standard", "--author-family", "fam-a", "--base", "main")
